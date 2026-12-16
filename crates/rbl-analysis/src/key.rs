@@ -190,6 +190,10 @@ pub enum Rule {
     /// minor: `bias` is added to every minor key's score. 89 % of the
     /// library is minor, and a correlation alone cannot know that.
     PreferMinor { bias: f64 },
+    /// A strong fifth can count twice for a weak root, through harmonic
+    /// folding and the key profile. In a near tie, prefer that fifth as
+    /// the root if its own pitch is stronger. Keep the winning mode.
+    StrongFifth { margin: f64 },
     /// When the match is close, the bass names the tonic. Fires when the
     /// best key's score exceeds the best score at any *other* tonic by less
     /// than `margin`; then the bass's strongest pitch class over `source`
@@ -236,7 +240,10 @@ pub struct KeyGrid {
 }
 
 /// The rules that ship, in order.
-pub const DEFAULT_RULES: &[Rule] = &[Rule::PreferMinor { bias: 0.1 }];
+pub const DEFAULT_RULES: &[Rule] = &[
+    Rule::PreferMinor { bias: 0.1 },
+    Rule::StrongFifth { margin: 0.02 },
+];
 
 /// What the rules are allowed to look at.
 #[derive(Debug, Clone, PartialEq)]
@@ -344,7 +351,7 @@ pub fn gather_evidence(
     };
     let wants_bass = rules.iter().find_map(|r| match r {
         Rule::BassRoot { source, .. } | Rule::BassVote { source, .. } => Some(*source),
-        Rule::PreferMinor { .. } => None,
+        Rule::PreferMinor { .. } | Rule::StrongFifth { .. } => None,
     });
     let bass = match wants_bass {
         Some(source) => bass_evidence(samples, sample_rate, options, offset, source, grid),
@@ -512,6 +519,20 @@ fn apply(rule: Rule, evidence: &KeyEvidence, scores: &mut Scores, current: Verdi
                 slot[1] += bias;
             }
             best_of(scores)
+        }
+        Rule::StrongFifth { margin } => {
+            let fifth = (current.tonic + 7) % 12;
+            let mode = usize::from(current.minor);
+            let lead = scores[current.tonic][mode] - scores[fifth][mode];
+            // Scale the tie window by the difference in pitch strength.
+            // A barely louder fifth gets almost no say.
+            let peak = evidence.chroma.iter().copied().fold(0.0_f64, f64::max);
+            let advantage = evidence.chroma[fifth] - evidence.chroma[current.tonic];
+            if lead >= 0.0 && lead * peak < margin * advantage {
+                Verdict { tonic: fifth, ..current }
+            } else {
+                current
+            }
         }
         Rule::BassRoot { margin, source } => {
             let own = scores[current.tonic][usize::from(current.minor)];

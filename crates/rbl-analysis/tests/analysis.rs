@@ -526,6 +526,33 @@ fn a_major_scale_reads_as_major_despite_the_minor_bias() {
 }
 
 #[test]
+fn key_prefers_the_stronger_root_in_a_near_tie_a_fifth_apart() {
+    use rbl_analysis::key::{judge, KeyEvidence, KeyOptions, DEFAULT_RULES};
+
+    // Whole-track pitch strengths from Follow Me, in order from C to B.
+    // F# supplies a fifth for Bm, which leads F#m by less than 0.004.
+    let mut evidence = KeyEvidence {
+        chroma: [
+            0.417594, 0.587939, 0.641166, 0.403770, 0.523107, 0.467240,
+            0.977511, 1.000000, 0.411364, 0.495469, 0.455649, 0.592473,
+        ],
+        bass: [[0.0; 12]; 7],
+    };
+    let detect = |e: &KeyEvidence| judge(e, KeyOptions::default(), DEFAULT_RULES).unwrap().key;
+    for shift in 0..12 {
+        let key = detect(&evidence);
+        assert_eq!(key.tonic, (6 + shift) % 12, "shift {shift}, got {}", key.name);
+        assert!(key.minor);
+        evidence.chroma.rotate_right(1);
+    }
+    assert_eq!(detect(&evidence).camelot(), "11A");
+
+    // A clear Bm lead must survive even when F# is still much louder.
+    evidence.chroma[11] = 0.65;
+    assert_eq!(detect(&evidence).name, "Bm");
+}
+
+#[test]
 fn camelot_codes_follow_the_wheel() {
     use rbl_analysis::key::MusicalKey;
     let cases = [("Abm", 8, true, "1A"), ("B", 11, false, "1B"), ("Am", 9, true, "8A"), ("C", 0, false, "8B"), ("Ebm", 3, true, "2A")];

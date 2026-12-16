@@ -92,6 +92,9 @@ and measurements live in [Reference evaluation](validation/reference-playlist.md
 - **A toss-up between a major key and its parallel minor goes to the
   minor.** (D or Dm: Dm.) The code's `PreferMinor` rule adds a fixed bias
   to every minor key's score.
+- **A strong fifth can be the root.** When two keys in the same mode
+  a fifth apart nearly tie, `StrongFifth` favors the higher root in
+  proportion to how much more strongly it sounds.
 - **When the key is not easy to determine, listen to the bass.** In the
   first 45 and the last 45 seconds, and on the first two bars of a phrase,
   the bass is usually playing the root note. Within each beat, listen on

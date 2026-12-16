@@ -4,7 +4,7 @@
 
 `key.rs` converts audio into pitch-class evidence, scores major/minor
 profiles, applies ordered rules, and returns an optional named key.
-The shipped `PreferMinor` rule does not require a grid; optional bass rules do.
+The shipped `PreferMinor` and `StrongFifth` rules work without a beat grid.
 
 Read [Assumptions](../assumptions.md) for the musical policy and
 [Pipeline](../pipeline.md) for grid-dependent ordering. The parameters and
@@ -84,8 +84,12 @@ The 24 scores go through the rule pipeline. Each rule is a named step
 with its own knobs; the gate reports for each how often it fired, what
 it fixed and what it broke.
 
-- `PreferMinor { bias }` — a toss-up between a major key and its parallel
-  minor goes to the minor: `bias` is added to every minor key's score.
+- `PreferMinor { bias }` adds `bias` to every minor key's score.
+- `StrongFifth { margin }` checks the key a perfect fifth above the winner
+  in the same mode. A note can support the lower key twice, as a possible
+  harmonic of its root and as its fifth. If the higher root is stronger,
+  it wins when the score gap is below `margin` times the difference in
+  pitch strengths normalized to the track's strongest pitch.
 - `BassRoot { margin, source }` — when the best key beats every other
   tonic by less than `margin`, the bass's strongest pitch class becomes
   the tonic and the mode is whichever scores higher there.
@@ -99,9 +103,8 @@ first sixteenth to eighth of a beat, so the second eighth is the bass line
 alone); the second eighths of the first two bars after each phrase start;
 or everything.
 
-`DEFAULT_RULES` is `PreferMinor` at a bias of 0.1. The bass rules stay in
-the pipeline for the rig and for other libraries; on the reference
-playlist they fix nothing.
+`DEFAULT_RULES` applies `PreferMinor` with a bias of 0.1, then `StrongFifth`
+with a maximum margin of 0.02. The bass rules remain optional.
 
 ## 17. Name
 
@@ -110,7 +113,8 @@ Rekordbox's names: `Dbm`, `F#m`, `Abm`, `Bbm` for the minors, `Db`, `F#`,
 
 ## Recorded evaluation
 
-**141 of 155** (91 %) on the reference playlist. `golden key` measures
+**141 of 155** (91 %) on the reference playlist before the addition of
+`StrongFifth`. `golden key` measures
 every combination:
 
 | front end | profiles | rule | exact |

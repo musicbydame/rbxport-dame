@@ -76,14 +76,13 @@ flowchart TD
 | 12. phrase starts | `downbeat.rs` | the four-bar novelty peaks that fall on downbeats ([Phrase boundaries](algorithms/phrase.md)) |
 | 12a. file-start adjustment | `lib.rs::anchor_file_start`, called by `analyse_with` | after half-beat correction and numbering, before key rules consume the grid; see below |
 | 13–14. Faraldo's edmkey | `key.rs` | as Essentia's `KeyExtractor` runs it, with the `edma` profiles ([Key detection](algorithms/key.md)) |
-| 15–16. minor on a toss-up | `key.rs` | the `PreferMinor` rule at a bias of 0.1 |
+| 15–16. key rules | `key.rs` | `PreferMinor` with a bias of 0.1, then `StrongFifth` with a maximum margin of 0.02 |
 | 17. name | `key.rs` | rekordbox's `ScaleName` spellings |
 
 Two more rules exist in `key.rs` and are not in the shipped pipeline:
 `BassRoot` and `BassVote`, which read the bass line's root when the profile
 match is not decisive. The gate measures them ([Reference evaluation](validation/reference-playlist.md),
-`golden key`); on the reference playlist they fix nothing, so
-`DEFAULT_RULES` is `PreferMinor` alone.
+`golden key`). Neither improved the recorded reference result.
 
 The transition fallback lives in `tempo.rs::TransitionTransients` and is
 used by `walk_beats`, its diagnostic `walk_report`, and `boundary` when no
