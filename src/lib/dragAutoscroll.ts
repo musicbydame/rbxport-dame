@@ -100,3 +100,64 @@ export function createDragAutoscroll(
     },
   };
 }
+
+/**
+ * The scroll container a drag over `target` should scroll: the nearest
+ * ancestor that scrolls vertically. None when that container scrolls itself
+ * during drags (`data-own-autoscroll`, the track list's reorder).
+ */
+function scrollerAt(target: EventTarget | null): HTMLElement | null {
+  for (let el = target instanceof Element ? target : null; el; el = el.parentElement) {
+    if (!(el instanceof HTMLElement)) continue;
+    if (el.dataset.ownAutoscroll !== undefined) return null;
+    if (el.scrollHeight > el.clientHeight && /auto|scroll|overlay/.test(getComputedStyle(el).overflowY)) return el;
+  }
+  return null;
+}
+
+/**
+ * Autoscrolls every scroll container in the window during any drag, with the
+ * same zone, step and repeat as the track list's reorder. Returns the
+ * uninstaller.
+ */
+export function installDragAutoscroll(win: Window = window): () => void {
+  let scroller: HTMLElement | null = null;
+  const auto = createDragAutoscroll(
+    () => {
+      if (!scroller?.isConnected) return null;
+      const top = scroller.getBoundingClientRect().top + scroller.clientTop;
+      return { top, bottom: top + scroller.clientHeight };
+    },
+    (dy) => {
+      if (!scroller) return false;
+      const before = scroller.scrollTop;
+      scroller.scrollTop = before + dy;
+      return scroller.scrollTop !== before;
+    },
+  );
+  const stop = () => {
+    auto.stop();
+    scroller = null;
+  };
+  const over = (e: DragEvent) => {
+    const next = scrollerAt(e.target);
+    if (next !== scroller) stop();
+    scroller = next;
+    if (scroller) auto.move(e.clientX, e.clientY);
+  };
+  // Leaving the window: `relatedTarget` is null only then.
+  const left = (e: DragEvent) => {
+    if (e.relatedTarget === null) stop();
+  };
+  win.addEventListener("dragover", over, true);
+  win.addEventListener("dragleave", left, true);
+  win.addEventListener("drop", stop, true);
+  win.addEventListener("dragend", stop, true);
+  return () => {
+    stop();
+    win.removeEventListener("dragover", over, true);
+    win.removeEventListener("dragleave", left, true);
+    win.removeEventListener("drop", stop, true);
+    win.removeEventListener("dragend", stop, true);
+  };
+}

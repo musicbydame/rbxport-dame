@@ -2536,6 +2536,7 @@ export const TrackTable = memo(function TrackTable({
       {filterOpen ? filterBar : null}
 
       <div className={styles.scroll} ref={scrollRef} data-testid="track-scroll"
+        data-own-autoscroll={onReorder ? "" : undefined}
         data-file-drop-playlist={onDropFiles ? (spec.source.kind === "collection" ? "all" : spec.source.kind === "playlist" ? spec.source.id : undefined) : undefined}
         role="grid" aria-rowcount={view.count}>
         {/*

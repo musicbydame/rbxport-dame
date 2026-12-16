@@ -4,11 +4,15 @@ import "./styles/base.css";
 import { Localization } from "./i18n";
 import { syncRekordboxBrowseAtStartup } from "./lib/rekordboxBrowse";
 import { initializeSentry } from "./lib/sentry";
+import { installDragAutoscroll } from "./lib/dragAutoscroll";
 import * as Sentry from "@sentry/react";
 
 // Suppress the webview's Reload/Inspect menu in every app window. Leave
 // propagation intact so the app's context-menu handlers still receive it.
 window.addEventListener("contextmenu", (event) => event.preventDefault());
+
+// Any drag scrolls the list under it near its top or bottom edge.
+installDragAutoscroll();
 
 const el = document.getElementById("root");
 if (!el) throw new Error("#root missing from index.html");
