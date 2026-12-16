@@ -700,9 +700,10 @@ fn audio_bands(path: &std::path::Path) -> Option<(Vec<rbl_analysis::arrangement:
     (!frames.is_empty()).then_some((frames, duration_ms))
 }
 
-/// Reads the beat grid from a track's ANLZ files beside `dat_path` and runs
-/// arrangement detection on the energy measured from the audio file, falling
-/// back to the best stored waveform only when the audio cannot be decoded.
+/// Reads the beat grid and optional `PSSI` phrase structure from a track's ANLZ
+/// files beside `dat_path` and runs hybrid arrangement detection on the energy
+/// measured from the audio file, falling back to the best stored waveform only
+/// when the audio cannot be decoded.
 fn compute_auto_cues_from_anlz(
     dat_path: Option<&std::path::Path>,
     audio_path: Option<&std::path::Path>,
@@ -710,6 +711,7 @@ fn compute_auto_cues_from_anlz(
     bpm_x100: u32,
 ) -> Vec<AutoCueDto> {
     let mut beats: Vec<rbl_analysis::arrangement::ArrangementBeat> = Vec::new();
+    let mut phrases: Vec<rbl_analysis::arrangement::ArrangementPhrase> = Vec::new();
     let measured = audio_path.and_then(audio_bands);
     let duration_ms = measured.as_ref().map_or(duration_ms, |&(_, ms)| ms);
     let mut frames: Vec<rbl_analysis::arrangement::BandFrame> = measured.map(|(f, _)| f).unwrap_or_default();
@@ -736,10 +738,25 @@ fn compute_auto_cues_from_anlz(
                     frames = rbl_analysis::arrangement::frames_from_bands(data);
                 }
             }
-            // Fallback to colour / mono waveforms in `.EXT`.
-            if frames.is_empty() {
-                let ext = rbl_anlz::sibling(dat, "EXT");
-                if let Ok(anlz_ext) = rbl_anlz::Anlz::read(&ext) {
+            // `.EXT` carries rekordbox's `PSSI` phrase tags (used as hybrid hints)
+            // as well as colour/mono fallback waveforms when audio is undecodable.
+            let ext = rbl_anlz::sibling(dat, "EXT");
+            if let Ok(anlz_ext) = rbl_anlz::Anlz::read(&ext) {
+                if let Some(structure) = anlz_ext.song_structure() {
+                    phrases = structure
+                        .phrases
+                        .iter()
+                        .filter_map(|p| {
+                            let kind = rbl_analysis::arrangement::PhraseHintKind::from_rekordbox_label(p.label)?;
+                            let beat = usize::from(p.beat).checked_sub(1).and_then(|i| beats.get(i))?;
+                            Some(rbl_analysis::arrangement::ArrangementPhrase {
+                                time_ms: beat.time_ms,
+                                kind,
+                            })
+                        })
+                        .collect();
+                }
+                if frames.is_empty() {
                     if let Some((_, data)) = anlz_ext.waveform(b"PWV4") {
                         frames = rbl_analysis::arrangement::frames_from_pwv4(data);
                     } else if let Some((_, data)) = anlz_ext.waveform(b"PWV5") {
@@ -765,7 +782,7 @@ fn compute_auto_cues_from_anlz(
         beats.last().map_or(0, |b| b.time_ms.saturating_add(2_000))
     };
 
-    arrangement_cues(&frames, &beats, effective_duration_ms, bpm_x100)
+    arrangement_cues_with_phrases(&frames, &beats, &phrases, effective_duration_ms, bpm_x100)
 }
 
 /// Both import and explicit scans use the same detector and pad assignment.
@@ -775,7 +792,23 @@ pub(crate) fn arrangement_cues(
     duration_ms: u32,
     bpm_x100: u32,
 ) -> Vec<AutoCueDto> {
-    let detected = rbl_analysis::arrangement::detect_arrangement_cues(frames, beats, duration_ms, bpm_x100);
+    arrangement_cues_with_phrases(frames, beats, &[], duration_ms, bpm_x100)
+}
+
+fn arrangement_cues_with_phrases(
+    frames: &[rbl_analysis::arrangement::BandFrame],
+    beats: &[rbl_analysis::arrangement::ArrangementBeat],
+    phrases: &[rbl_analysis::arrangement::ArrangementPhrase],
+    duration_ms: u32,
+    bpm_x100: u32,
+) -> Vec<AutoCueDto> {
+    let detected = rbl_analysis::arrangement::detect_arrangement_cues_with_phrases(
+        frames,
+        beats,
+        phrases,
+        duration_ms,
+        bpm_x100,
+    );
     detected
         .into_iter()
         .zip(HOT_PAD_LETTERS)

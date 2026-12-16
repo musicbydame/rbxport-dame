@@ -37,6 +37,53 @@ pub struct ArrangementCue {
     pub color_index: u8,
 }
 
+/// Structural hint derived from a saved song-structure tag (e.g. rekordbox `PSSI`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PhraseHintKind {
+    Intro,
+    Up,
+    Down,
+    Chorus,
+    Verse,
+    Bridge,
+    Outro,
+}
+
+impl PhraseHintKind {
+    /// Maps a rekordbox `PSSI` phrase label (such as `"CHORUS 1"`, `"DOWN"`,
+    /// `"BRIDGE"`, or `"OUTRO 2"`) into a structural hint kind.
+    #[must_use]
+    pub fn from_rekordbox_label(label: &str) -> Option<Self> {
+        let s = label.trim();
+        if s.starts_with("OUTRO") {
+            Some(Self::Outro)
+        } else if s.starts_with("BRIDGE") {
+            Some(Self::Bridge)
+        } else if s.starts_with("CHORUS") {
+            Some(Self::Chorus)
+        } else if s.starts_with("DOWN") {
+            Some(Self::Down)
+        } else if s.starts_with("UP") {
+            Some(Self::Up)
+        } else if s.starts_with("VERSE") {
+            Some(Self::Verse)
+        } else if s.starts_with("INTRO") {
+            Some(Self::Intro)
+        } else {
+            None
+        }
+    }
+}
+
+/// One saved phrase boundary (e.g. from rekordbox `PSSI`) used as a hybrid hint
+/// alongside audio energy analysis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArrangementPhrase {
+    /// Phrase start timestamp in milliseconds on the beat grid.
+    pub time_ms: u32,
+    pub kind: PhraseHintKind,
+}
+
 // Rekordbox desktop hot-cue palette indices (matching `CueColorMenu.tsx`).
 const COLOR_INTRO: u8 = 9; // #00E0FF Cyan
 const COLOR_BASS: u8 = 56; // #B432FF Purple
@@ -237,16 +284,38 @@ struct DropRegion {
     end_bar: usize,
 }
 
-/// Detects up to 8 arrangement-based DJ cue points for a track.
+#[derive(Debug, Clone, Copy)]
+struct BarPhrase {
+    bar: usize,
+    kind: PhraseHintKind,
+}
+
+/// Detects up to 8 arrangement-based DJ cue points for a track from audio energy
+/// alone.
 ///
 /// Works even when `beats` or `frames` are empty (synthesizing a grid from
 /// `bpm_x100` or spacing cues evenly across `duration_ms` as a graceful
 /// fallback), so every playable track receives 8 usable cue points.
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn detect_arrangement_cues(
     frames: &[BandFrame],
     beats: &[ArrangementBeat],
+    duration_ms: u32,
+    bpm_x100: u32,
+) -> Vec<ArrangementCue> {
+    detect_arrangement_cues_with_phrases(frames, beats, &[], duration_ms, bpm_x100)
+}
+
+/// Hybrid arrangement detector: combines audio energy analysis with optional
+/// saved phrase hints (such as rekordbox `PSSI` phrases when available).
+///
+/// When `phrases` is empty, behaves identically to [`detect_arrangement_cues`].
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn detect_arrangement_cues_with_phrases(
+    frames: &[BandFrame],
+    beats: &[ArrangementBeat],
+    phrases: &[ArrangementPhrase],
     duration_ms: u32,
     bpm_x100: u32,
 ) -> Vec<ArrangementCue> {
@@ -293,8 +362,17 @@ pub fn detect_arrangement_cues(
         .unwrap_or(n - 1)
         .max(first_bar);
 
-    let novelty = compute_novelty(&bars);
-    let drops = find_drop_regions(&bars, first_bar, last_audible);
+    let bar_phrases = map_phrases_to_bars(phrases, &bar_starts);
+
+    let mut novelty = compute_novelty(&bars);
+    for p in &bar_phrases {
+        if p.bar < novelty.len() {
+            novelty[p.bar] += 0.30;
+        }
+    }
+
+    let audio_drops = find_drop_regions(&bars, first_bar, last_audible);
+    let drops = refine_drops_with_phrases(&bars, audio_drops, &bar_phrases, first_bar, last_audible);
 
     let mut candidates: Vec<Candidate> = Vec::new();
 
@@ -385,7 +463,8 @@ pub fn detect_arrangement_cues(
 
         // Break 2 between Drop 1 and Drop 2.
         if let Some(d1) = first_drop {
-            if let Some(b2) = find_break_between(&bars, &novelty, d1.end_bar, d2.start_bar) {
+            let b2 = find_break_between_hybrid(&bars, &novelty, &bar_phrases, d1, d2.start_bar);
+            if let Some(b2) = b2 {
                 candidates.push(Candidate {
                     bar: b2,
                     position_ms: bars[b2].start_ms,
@@ -428,6 +507,7 @@ pub fn detect_arrangement_cues(
     let (bridge_bar, outro_bar) = find_bridge_and_outro(
         &bars,
         &novelty,
+        &bar_phrases,
         first_bar,
         last_audible,
         second_drop.or(first_drop),
@@ -466,9 +546,12 @@ pub fn detect_arrangement_cues(
                 continue;
             }
             let ahead = (phrase + 4 - c.bar % 4) % 4;
-            // A 2-bar cut only ends a full 8-bar phrase; 2 bars before a
-            // mid-phrase 4-bar line is a real section start (tested on 187 tracks).
-            let full_phrase = ahead == 1 || (ahead == 2 && (c.bar + 2) % 8 == d1.start_bar % 8);
+            let on_saved_phrase = bar_phrases.iter().any(|p| p.bar == c.bar);
+            // A 2-bar cut only ends a full 8-bar phrase; skip the 2-bar shift
+            // when the cue already sits on a saved PSSI phrase boundary (handles
+            // tracks with an odd-length mid-track phrase shift).
+            let full_phrase = ahead == 1
+                || (!on_saved_phrase && ahead == 2 && (c.bar + 2) % 8 == d1.start_bar % 8);
             if full_phrase && c.bar + ahead < n {
                 c.bar += ahead;
             } else if ahead == 3 && c.bar > first_bar {
@@ -1028,6 +1111,225 @@ fn find_drop_b(bars: &[BarFeature], novelty: &[f32], drop: DropRegion) -> Option
     })
 }
 
+/// Maps saved phrase timestamps onto their nearest bar indices in `bar_starts`.
+fn map_phrases_to_bars(phrases: &[ArrangementPhrase], bar_starts: &[u32]) -> Vec<BarPhrase> {
+    if phrases.is_empty() || bar_starts.is_empty() {
+        return Vec::new();
+    }
+    let mut mapped: Vec<BarPhrase> = Vec::with_capacity(phrases.len());
+    for p in phrases {
+        let idx = bar_starts.partition_point(|&t| t <= p.time_ms);
+        let bar = if idx == 0 {
+            0
+        } else if idx >= bar_starts.len() {
+            bar_starts.len() - 1
+        } else {
+            let prev = bar_starts[idx - 1];
+            let next = bar_starts[idx];
+            if p.time_ms.saturating_sub(prev) <= next.saturating_sub(p.time_ms) {
+                idx - 1
+            } else {
+                idx
+            }
+        };
+        if mapped.last().is_some_and(|last| last.bar == bar && last.kind == p.kind) {
+            continue;
+        }
+        mapped.push(BarPhrase { bar, kind: p.kind });
+    }
+    mapped.sort_by_key(|p| p.bar);
+    mapped
+}
+
+/// Extracts contiguous `Chorus` phrase runs (merging consecutive `CHORUS` sub-phrases
+/// into one `[start_bar, end_bar)` region).
+fn chorus_runs_from_phrases(phrases: &[BarPhrase], last_audible: usize) -> Vec<DropRegion> {
+    let mut runs = Vec::new();
+    let mut i = 0;
+    while i < phrases.len() {
+        if phrases[i].kind != PhraseHintKind::Chorus {
+            i += 1;
+            continue;
+        }
+        let start_bar = phrases[i].bar;
+        while i < phrases.len() && phrases[i].kind == PhraseHintKind::Chorus {
+            i += 1;
+        }
+        let end_bar = phrases
+            .get(i)
+            .map_or(last_audible + 1, |next| next.bar)
+            .min(last_audible + 1);
+        if end_bar >= start_bar + 4 {
+            runs.push(DropRegion { start_bar, end_bar });
+        }
+    }
+    runs
+}
+
+/// Refines audio-detected drop regions using saved `PSSI` phrase hints:
+/// - snaps near-miss drop starts (within ±3 bars) onto a fresh `Chorus` phrase line;
+/// - recovers a missing second-half `Drop 2` (or replaces an intro-groove `Drop 1`)
+///   when audio alone missed it and `PSSI` marks an energetic `Chorus` run.
+fn refine_drops_with_phrases(
+    bars: &[BarFeature],
+    mut drops: Vec<DropRegion>,
+    phrases: &[BarPhrase],
+    first_bar: usize,
+    last_audible: usize,
+) -> Vec<DropRegion> {
+    if phrases.is_empty() {
+        return drops;
+    }
+    let chorus_runs = chorus_runs_from_phrases(phrases, last_audible);
+    if chorus_runs.is_empty() {
+        return drops;
+    }
+
+    // 1. Snap near-miss drop starts onto the nearest fresh Chorus start within ±3 bars.
+    for d in &mut drops {
+        if let Some(c) = chorus_runs
+            .iter()
+            .filter(|c| c.start_bar.abs_diff(d.start_bar) <= 3 && c.start_bar < bars.len())
+            .min_by_key(|c| c.start_bar.abs_diff(d.start_bar))
+        {
+            if bars[c.start_bar].low >= 0.45 || bars[c.start_bar].total >= 0.55 {
+                d.start_bar = c.start_bar;
+                if d.end_bar <= d.start_bar + 4 {
+                    d.end_bar = c.end_bar;
+                }
+            }
+        }
+    }
+
+    let span = last_audible.saturating_sub(first_bar).max(1);
+    let mid_bar = first_bar + span / 2;
+
+    // 2. If audio still picked an early intro groove (<= first_bar + 20) as Drop 1,
+    // check if PSSI has a real Chorus run later in the first half (preceded by Down/Up).
+    if let Some(d1) = drops.first().copied() {
+        if d1.start_bar <= first_bar + 20 && span >= 64 {
+            let max_d1_start = drops
+                .get(1)
+                .map_or(mid_bar + 12, |d2| d2.start_bar.saturating_sub(12));
+            if let Some(better) = chorus_runs
+                .iter()
+                .copied()
+                .filter(|c| {
+                    c.start_bar >= first_bar + 24
+                        && c.start_bar < max_d1_start
+                        && c.end_bar.saturating_sub(c.start_bar) >= 8
+                        && mean_bar(&bars[c.start_bar..c.end_bar.min(bars.len())]).total >= 0.55
+                })
+                .max_by(|a, b| {
+                    drop_score(bars, *a)
+                        .partial_cmp(&drop_score(bars, *b))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+            {
+                drops[0] = better;
+            }
+        }
+    }
+
+    // 3. Recover drops from PSSI Chorus runs when audio found none, or missed
+    // a second-half Drop 2 (only 1 drop or both drops in the first half).
+    if drops.is_empty() {
+        let mut usable: Vec<DropRegion> = chorus_runs
+            .iter()
+            .copied()
+            .filter(|c| {
+                c.end_bar.saturating_sub(c.start_bar) >= 8
+                    && c.start_bar < bars.len()
+                    && mean_bar(&bars[c.start_bar..c.end_bar.min(bars.len())]).total >= 0.45
+            })
+            .collect();
+        if usable.len() > 2 {
+            usable = select_balanced_drops(bars, &usable, first_bar, last_audible);
+        }
+        return usable;
+    }
+
+    let needs_back_drop = match drops.as_slice() {
+        [d1] => d1.end_bar < first_bar + (span * 65) / 100,
+        [_, d2, ..] => d2.start_bar < mid_bar,
+        [] => false,
+    };
+    if needs_back_drop {
+        let min_start = drops[0].end_bar.max(first_bar + (span * 45) / 100);
+        let max_start = last_audible.saturating_sub(8);
+        if let Some(d2) = chorus_runs
+            .iter()
+            .copied()
+            .filter(|c| {
+                c.start_bar >= min_start
+                    && c.start_bar <= max_start
+                    && c.end_bar.saturating_sub(c.start_bar) >= 8
+                    && mean_bar(&bars[c.start_bar..c.end_bar.min(bars.len())]).total >= 0.45
+            })
+            .max_by(|a, b| {
+                drop_score(bars, *a)
+                    .partial_cmp(&drop_score(bars, *b))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+        {
+            if drops.len() >= 2 {
+                drops[1] = d2;
+            } else {
+                drops.push(d2);
+            }
+        }
+    }
+
+    drops.sort_by_key(|d| d.start_bar);
+    drops.truncate(2);
+    drops
+}
+
+/// Finds the start of Break 2 between Drop 1 and Drop 2, preferring a saved
+/// `Down` phrase boundary when audio confirms reduced low-end energy there.
+fn find_break_between_hybrid(
+    bars: &[BarFeature],
+    novelty: &[f32],
+    phrases: &[BarPhrase],
+    drop1: DropRegion,
+    drop2_start: usize,
+) -> Option<usize> {
+    if drop2_start <= drop1.start_bar + 12 {
+        return find_break_between(bars, novelty, drop1.end_bar, drop2_start);
+    }
+
+    // Fresh `Down` starts between Drop 1 and Drop 2 (skipping consecutive DOWNs).
+    let mut best_down: Option<(usize, f32)> = None;
+    let mut prev_down = false;
+    for p in phrases {
+        let is_down = p.kind == PhraseHintKind::Down;
+        let fresh = is_down && !prev_down;
+        prev_down = is_down;
+        if !fresh {
+            continue;
+        }
+        if p.bar >= drop1.start_bar + 12 && p.bar + 4 <= drop2_start && p.bar < bars.len() {
+            let after_low = mean_bar(&bars[p.bar..(p.bar + 4).min(drop2_start)]).low;
+            let before_low = mean_bar(&bars[p.bar.saturating_sub(4)..p.bar]).low;
+            if after_low < 0.55 {
+                // Favor the breakdown that follows a loud section and sits
+                // near/after Drop 1's end (main breakdown before Drop 2).
+                let drop_mag = (before_low - after_low).max(0.0);
+                let closeness = if p.bar >= drop1.end_bar.saturating_sub(4) { 0.4 } else { 0.0 };
+                let score = drop_mag + closeness + (1.0 - after_low) * 0.3;
+                if best_down.is_none_or(|(_, s)| score > s) {
+                    best_down = Some((p.bar, score));
+                }
+            }
+        }
+    }
+
+    if let Some((bar, _)) = best_down {
+        return Some(bar);
+    }
+    find_break_between(bars, novelty, drop1.end_bar, drop2_start)
+}
+
 /// Finds the start of Break 2 between Drop 1 and Drop 2.
 fn find_break_between(
     bars: &[BarFeature],
@@ -1051,8 +1353,84 @@ fn find_break_between(
     })
 }
 
+/// Hybrid `Bridge` + `Outro` helper when saved `PSSI` phrases contain an
+/// `OUTRO` marker in the back portion of the track.
+fn find_bridge_and_outro_from_phrases(
+    bars: &[BarFeature],
+    phrases: &[BarPhrase],
+    first_bar: usize,
+    last_audible: usize,
+    last_drop: Option<DropRegion>,
+) -> Option<(Option<usize>, usize)> {
+    let span = last_audible.saturating_sub(first_bar);
+    let min_outro = first_bar + (span * 55) / 100;
+    let after_drop_start = last_drop.map_or(min_outro, |d| d.start_bar + 6);
+
+    let pssi_outro = phrases
+        .iter()
+        .find(|p| {
+            p.kind == PhraseHintKind::Outro
+                && p.bar >= min_outro
+                && p.bar >= after_drop_start
+                && p.bar <= last_audible.saturating_sub(1)
+        })
+        .map(|p| p.bar)?;
+
+    let bridge_lo = pssi_outro
+        .saturating_sub(24)
+        .max(last_drop.map_or(first_bar + 4, |d| d.start_bar + 8));
+    let bridge_hi = pssi_outro.saturating_sub(4);
+
+    let pssi_bridge = if bridge_lo <= bridge_hi {
+        // Prefer an explicit `BRIDGE` tag; otherwise take the latest fresh
+        // `DOWN` phrase right before `Outro`.
+        let explicit = phrases
+            .iter()
+            .rev()
+            .find(|p| p.kind == PhraseHintKind::Bridge && p.bar >= bridge_lo && p.bar <= bridge_hi)
+            .map(|p| p.bar);
+        explicit.or_else(|| {
+            let mut latest_fresh_down = None;
+            let mut prev_down = false;
+            for p in phrases {
+                let is_down = p.kind == PhraseHintKind::Down;
+                let fresh = is_down && !prev_down;
+                prev_down = is_down;
+                if fresh && p.bar >= bridge_lo && p.bar <= bridge_hi {
+                    latest_fresh_down = Some(p.bar);
+                }
+            }
+            latest_fresh_down
+        })
+    } else {
+        None
+    };
+
+    // If `PSSI` had no `BRIDGE`/`DOWN` right before `Outro`, still detect a
+    // strong audio wind-down (e.g. Drop 2 ends 8..16 bars before Outro).
+    let audio_bridge = if pssi_bridge.is_none() && bridge_lo <= bridge_hi {
+        last_drop.and_then(|d| {
+            let end_bar = d.end_bar;
+            if end_bar >= bridge_lo && end_bar <= bridge_hi && pssi_outro.saturating_sub(end_bar) >= 6 {
+                let prev = mean_bar(&bars[end_bar.saturating_sub(4)..end_bar]);
+                let next = mean_bar(&bars[end_bar..pssi_outro.min(end_bar + 8)]);
+                let drop_mag = (prev.total - next.total).max(0.0);
+                let low_mag = (prev.low - next.low).max(0.0);
+                (drop_mag >= 0.14 || low_mag >= 0.18).then_some(end_bar)
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+
+    Some((pssi_bridge.or(audio_bridge), pssi_outro))
+}
+
 /// Finds the post-Drop-2 `Bridge` (right before `Outro`) and the `Outro`
-/// mix-out cue point.
+/// mix-out cue point, combining saved `PSSI` phrase hints (`OUTRO`, `BRIDGE`,
+/// `DOWN`) with audio energy transitions.
 ///
 /// Many dance/club tracks step down twice at the end:
 ///   `Drop 2` → `Bridge` (8–16 bar wind-down / stripped groove) → `Outro` (final 8–16 bar mix-out).
@@ -1060,6 +1438,7 @@ fn find_break_between(
 fn find_bridge_and_outro(
     bars: &[BarFeature],
     novelty: &[f32],
+    phrases: &[BarPhrase],
     first_bar: usize,
     last_audible: usize,
     last_drop: Option<DropRegion>,
@@ -1067,6 +1446,12 @@ fn find_bridge_and_outro(
 ) -> (Option<usize>, Option<usize>) {
     if last_audible <= first_bar + 8 {
         return (None, None);
+    }
+
+    if let Some((bridge, outro)) =
+        find_bridge_and_outro_from_phrases(bars, phrases, first_bar, last_audible, last_drop)
+    {
+        return (bridge, Some(outro));
     }
 
     let span = last_audible.saturating_sub(first_bar);
@@ -1102,7 +1487,7 @@ fn find_bridge_and_outro(
         }
     }
 
-    let outro_hi = last_audible.saturating_sub(4);
+    let outro_hi = last_audible.saturating_sub(3);
     if tail_start >= outro_hi {
         return (None, Some(last_audible.saturating_sub(8).max(first_bar + 4)));
     }
@@ -1719,6 +2104,93 @@ mod tests {
         assert_eq!(cues.len(), 8, "{cues:?}");
         assert_eq!(bar_of("Drop"), Some(32), "{cues:?}");
         assert_eq!(bar_of("Drop 2"), Some(80), "{cues:?}");
+        assert_eq!(bar_of("Outro"), Some(112), "{cues:?}");
+    }
+
+    /// Hybrid mode uses saved `PSSI` phrase hints to separate `Bridge` (`DOWN`)
+    /// from `Outro` (`OUTRO`) even when the audio tail steps down gently, and
+    /// snaps `Drop 2` onto its `CHORUS` start.
+    #[test]
+    fn hybrid_phrases_anchor_bridge_and_outro_and_snap_drop_two() {
+        let bar_ms = 1_875_u32;
+        let total_bars = 168_u32;
+        let beats = grid_for_bars(total_bars, bar_ms);
+        let frames: Vec<BandFrame> = (0..total_bars)
+            .flat_map(|bar| {
+                let f = match bar {
+                    0..16 => BandFrame { low: 0.15, mid: 0.25, high: 0.30 },
+                    16..32 => BandFrame { low: 0.72, mid: 0.45, high: 0.45 },
+                    32..48 => BandFrame { low: 0.15, mid: 0.60, high: 0.50 },
+                    48..80 => BandFrame { low: 0.96, mid: 0.88, high: 0.82 },
+                    80..111 => BandFrame { low: 0.15, mid: 0.62, high: 0.50 },
+                    111 => BandFrame { low: 0.80, mid: 0.72, high: 0.68 }, // 1-bar early bass pickup
+                    112..144 => BandFrame { low: 0.95, mid: 0.88, high: 0.82 },
+                    // Gentle, nearly flat tail from 144..168 where audio alone sees one step-down.
+                    144..152 => BandFrame { low: 0.25, mid: 0.35, high: 0.35 },
+                    _ => BandFrame { low: 0.22, mid: 0.30, high: 0.30 },
+                };
+                [f; 4]
+            })
+            .collect();
+
+        let phrases = vec![
+            ArrangementPhrase { time_ms: 0, kind: PhraseHintKind::Intro },
+            ArrangementPhrase { time_ms: 32 * bar_ms, kind: PhraseHintKind::Down },
+            ArrangementPhrase { time_ms: 48 * bar_ms, kind: PhraseHintKind::Chorus },
+            ArrangementPhrase { time_ms: 80 * bar_ms, kind: PhraseHintKind::Down },
+            ArrangementPhrase { time_ms: 112 * bar_ms, kind: PhraseHintKind::Chorus },
+            ArrangementPhrase { time_ms: 144 * bar_ms, kind: PhraseHintKind::Down },
+            ArrangementPhrase { time_ms: 152 * bar_ms, kind: PhraseHintKind::Outro },
+        ];
+
+        let cues = detect_arrangement_cues_with_phrases(&frames, &beats, &phrases, total_bars * bar_ms, 12_800);
+        let bar_of = |label: &str| cues.iter().find(|c| c.label == label).map(|c| c.position_ms / bar_ms);
+        assert_eq!(cues.len(), 8, "{cues:?}");
+        assert_eq!(bar_of("Drop"), Some(48), "{cues:?}");
+        assert_eq!(bar_of("Break 2"), Some(80), "{cues:?}");
+        assert_eq!(bar_of("Drop 2"), Some(112), "{cues:?}");
+        assert_eq!(bar_of("Bridge"), Some(144), "{cues:?}");
+        assert_eq!(bar_of("Outro"), Some(152), "{cues:?}");
+    }
+
+    /// Hybrid mode recovers a low-bass vocal Drop 2 + Bridge + Outro from `PSSI`
+    /// when audio alone only detects Drop 1.
+    #[test]
+    fn hybrid_phrases_recover_low_bass_drop_two_and_explicit_bridge() {
+        let bar_ms = 1_875_u32;
+        let total_bars = 128_u32;
+        let beats = grid_for_bars(total_bars, bar_ms);
+        let frames: Vec<BandFrame> = (0..total_bars)
+            .flat_map(|bar| {
+                let f = match bar {
+                    0..16 => BandFrame { low: 0.15, mid: 0.25, high: 0.30 },
+                    16..32 => BandFrame { low: 0.15, mid: 0.55, high: 0.50 },
+                    32..56 => BandFrame { low: 0.98, mid: 0.90, high: 0.85 }, // Loud Drop 1
+                    56..72 => BandFrame { low: 0.15, mid: 0.45, high: 0.40 }, // Break 2
+                    72..96 => BandFrame { low: 0.40, mid: 0.80, high: 0.78 }, // Vocal/melodic Drop 2
+                    96..112 => BandFrame { low: 0.22, mid: 0.52, high: 0.45 }, // Bridge
+                    _ => BandFrame { low: 0.14, mid: 0.22, high: 0.25 },       // Outro
+                };
+                [f; 4]
+            })
+            .collect();
+
+        let phrases = vec![
+            ArrangementPhrase { time_ms: 0, kind: PhraseHintKind::Intro },
+            ArrangementPhrase { time_ms: 32 * bar_ms, kind: PhraseHintKind::Chorus },
+            ArrangementPhrase { time_ms: 56 * bar_ms, kind: PhraseHintKind::Down },
+            ArrangementPhrase { time_ms: 72 * bar_ms, kind: PhraseHintKind::Chorus },
+            ArrangementPhrase { time_ms: 96 * bar_ms, kind: PhraseHintKind::Bridge },
+            ArrangementPhrase { time_ms: 112 * bar_ms, kind: PhraseHintKind::Outro },
+        ];
+
+        let cues = detect_arrangement_cues_with_phrases(&frames, &beats, &phrases, total_bars * bar_ms, 12_800);
+        let bar_of = |label: &str| cues.iter().find(|c| c.label == label).map(|c| c.position_ms / bar_ms);
+        assert_eq!(cues.len(), 8, "{cues:?}");
+        assert_eq!(bar_of("Drop"), Some(32), "{cues:?}");
+        assert_eq!(bar_of("Break 2"), Some(56), "{cues:?}");
+        assert_eq!(bar_of("Drop 2"), Some(72), "{cues:?}");
+        assert_eq!(bar_of("Bridge"), Some(96), "{cues:?}");
         assert_eq!(bar_of("Outro"), Some(112), "{cues:?}");
     }
 }

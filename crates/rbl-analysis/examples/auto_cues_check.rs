@@ -95,12 +95,20 @@ fn main() {
         while let Some(chunk) = stream.next_chunk() { bands.push(chunk); }
         let (frames, duration_ms) = bands.finish();
         let decode = started.elapsed();
-        let audio = arr::detect_arrangement_cues(&frames, &beats, duration_ms, bpm as u32);
+        let phrase_hints: Vec<arr::ArrangementPhrase> = labelled
+            .iter()
+            .filter_map(|&(time_ms, label)| {
+                arr::PhraseHintKind::from_rekordbox_label(label)
+                    .map(|kind| arr::ArrangementPhrase { time_ms, kind })
+            })
+            .collect();
+        let audio = arr::detect_arrangement_cues_with_phrases(&frames, &beats, &phrase_hints, duration_ms, bpm as u32);
+        let pure_audio = arr::detect_arrangement_cues(&frames, &beats, duration_ms, bpm as u32);
 
         let wave_frames = rbl_anlz::Anlz::read(&rbl_anlz::sibling(&dat, "2EX")).ok()
             .and_then(|a| a.waveform(b"PWV6").map(|(_, d)| arr::frames_from_bands(d)))
             .unwrap_or_default();
-        let wave = arr::detect_arrangement_cues(&wave_frames, &beats, (length as u32) * 1_000, bpm as u32);
+        let wave = pure_audio;
 
         if std::env::var("DUMP").is_ok_and(|d| title.contains(&d)) {
             let mean = |f: &[arr::BandFrame], dur: u32, a: u32, b: u32| {
@@ -128,7 +136,7 @@ fn main() {
         println!("== {title}  ({:.1} BPM, decoded in {:.1}s)\n   {folder}", bpm as f64 / 100.0, decode.as_secs_f64());
         println!("   your hot cues (bar): {}", user.iter().map(|&u| format!("{:.1}", bar_of(u))).collect::<Vec<_>>().join(" "));
         println!("   rekordbox phrases: {}", labelled.iter().map(|&(p, l)| format!("{:.0}:{l}", bar_of(p))).collect::<Vec<_>>().join(" "));
-        println!("   {:<9} {:>7} {:>9} {:>9} | {:<9} {:>7} {:>9}", "audio", "bar", "Δyours", "Δphrase", "waveform", "bar", "Δphrase");
+        println!("   {:<9} {:>7} {:>9} {:>9} | {:<9} {:>7} {:>9}", "hybrid", "bar", "Δyours", "Δphrase", "pure-aud", "bar", "Δphrase");
         for i in 0..audio.len().max(wave.len()) {
             let a = audio.get(i);
             let w = wave.get(i);
@@ -175,7 +183,7 @@ fn main() {
         println!("   {o:+.2} beats  {t}");
     }
     let avg = |(s, n): (f64, u32)| if n == 0 { "-".into() } else { format!("{:.2} bars over {n}", s / f64::from(n)) };
-    println!("mean distance from each of your hot cues to the nearest auto cue: audio {} | waveform {}", avg(totals[0]), avg(totals[1]));
-    println!("Drops/Breaks vs rekordbox CHORUS/DOWN starts: audio {} ({} exact) | waveform {} ({} exact)", avg(totals[4]), exact[0], avg(totals[5]), exact[1]);
-    println!("mean distance from each rekordbox phrase to the nearest auto cue:  audio {} | waveform {}", avg(totals[2]), avg(totals[3]));
+    println!("mean distance from each of your hot cues to the nearest auto cue: hybrid {} | pure-audio {}", avg(totals[0]), avg(totals[1]));
+    println!("Drops/Breaks vs rekordbox CHORUS/DOWN starts: hybrid {} ({} exact) | pure-audio {} ({} exact)", avg(totals[4]), exact[0], avg(totals[5]), exact[1]);
+    println!("mean distance from each rekordbox phrase to the nearest auto cue:  hybrid {} | pure-audio {}", avg(totals[2]), avg(totals[3]));
 }
