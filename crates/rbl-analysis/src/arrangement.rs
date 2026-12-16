@@ -329,7 +329,7 @@ pub fn detect_arrangement_cues(
                 position_ms: bars[fake_bar].start_ms,
                 label: "Fake".into(),
                 color_index: COLOR_FAKE,
-                priority: 82,
+                priority: 80,
                 tight_before_drop: true,
             });
         }
@@ -342,7 +342,7 @@ pub fn detect_arrangement_cues(
                 position_ms: bars[b1].start_ms,
                 label: "Break".into(),
                 color_index: COLOR_BREAK,
-                priority: 88,
+                priority: 90,
                 tight_before_drop: false,
             });
         }
@@ -367,7 +367,7 @@ pub fn detect_arrangement_cues(
                 position_ms: bars[db1].start_ms,
                 label: "Drop B".into(),
                 color_index: COLOR_DROP_B,
-                priority: 86,
+                priority: 82,
                 tight_before_drop: false,
             });
         }
@@ -379,7 +379,7 @@ pub fn detect_arrangement_cues(
             position_ms: bars[d2.start_bar].start_ms,
             label: "Drop 2".into(),
             color_index: COLOR_DROP,
-            priority: 95,
+            priority: 96,
             tight_before_drop: false,
         });
 
@@ -391,23 +391,9 @@ pub fn detect_arrangement_cues(
                     position_ms: bars[b2].start_ms,
                     label: "Break 2".into(),
                     color_index: COLOR_BREAK,
-                    priority: 92,
+                    priority: 93,
                     tight_before_drop: false,
                 });
-
-                // Bridge inside a long breakdown between Drop 1 and Drop 2.
-                if d2.start_bar.saturating_sub(b2) >= 20 {
-                    if let Some(bridge_bar) = find_bridge(&bars, &novelty, b2 + 8, d2.start_bar.saturating_sub(4)) {
-                        candidates.push(Candidate {
-                            bar: bridge_bar,
-                            position_ms: bars[bridge_bar].start_ms,
-                            label: "Bridge".into(),
-                            color_index: COLOR_BRIDGE,
-                            priority: 74,
-                            tight_before_drop: false,
-                        });
-                    }
-                }
             }
         }
 
@@ -431,36 +417,52 @@ pub fn detect_arrangement_cues(
                 position_ms: bars[db2].start_ms,
                 label: "Drop 2B".into(),
                 color_index: COLOR_DROP_B,
-                priority: 80,
+                priority: 78,
                 tight_before_drop: false,
             });
         }
     }
 
-    // Outro (after the last drop, or final section of the track).
-    let after_last_drop = second_drop
-        .or(first_drop)
-        .map_or(first_bar + (last_audible.saturating_sub(first_bar) * 3) / 4, |d| d.end_bar);
-    if let Some(outro_bar) = find_outro(&bars, &novelty, after_last_drop, last_audible) {
+    // Bridge (right before Outro) and Outro after the last drop.
+    let phrase_anchor = first_drop.map_or(first_bar, |d| d.start_bar);
+    let (bridge_bar, outro_bar) = find_bridge_and_outro(
+        &bars,
+        &novelty,
+        first_bar,
+        last_audible,
+        second_drop.or(first_drop),
+        phrase_anchor,
+    );
+    if let Some(br) = bridge_bar {
         candidates.push(Candidate {
-            bar: outro_bar,
-            position_ms: bars[outro_bar].start_ms,
+            bar: br,
+            position_ms: bars[br].start_ms,
+            label: "Bridge".into(),
+            color_index: COLOR_BRIDGE,
+            priority: 91,
+            tight_before_drop: false,
+        });
+    }
+    if let Some(outro) = outro_bar {
+        candidates.push(Candidate {
+            bar: outro,
+            position_ms: bars[outro].start_ms,
             label: "Outro".into(),
             color_index: COLOR_OUTRO,
-            priority: 94,
+            priority: 95,
             tight_before_drop: false,
         });
     }
 
     // Producers cut the low end for the last 1-2 bars of a phrase before a
-    // break or outro (from a drop, or from the intro into the first break).
+    // break, bridge, or outro (from a drop, or from the intro into the first break).
     // A 1-bar cut snaps to the next 4-bar line, a 2-bar cut to the next 8-bar line.
     // The section starts on the phrase line after that cut, so move the cue
     // there, counted in 4-bar steps from the first drop.
     if let Some(d1) = first_drop {
         let phrase = d1.start_bar % 4;
         for c in &mut candidates {
-            if !(c.label.starts_with("Break") || c.label == "Outro") {
+            if !(c.label.starts_with("Break") || c.label == "Bridge" || c.label == "Outro") {
                 continue;
             }
             let ahead = (phrase + 4 - c.bar % 4) % 4;
@@ -680,44 +682,108 @@ fn mean_bar(slice: &[BarFeature]) -> BarFeature {
 
 /// Finds primary high-energy drop regions (typically Drop 1 and Drop 2).
 fn find_drop_regions(bars: &[BarFeature], first_bar: usize, last_audible: usize) -> Vec<DropRegion> {
-    let n = bars.len();
     if last_audible <= first_bar + 8 {
+        return Vec::new();
+    }
+
+    let min_drop_bars = if bars.len() >= 64 { 8 } else { 4 };
+    let mut merged = collect_drop_regions(bars, first_bar, last_audible, 0.74, 0.66, min_drop_bars);
+
+    let span = last_audible.saturating_sub(first_bar);
+
+    // If only one drop cleared the primary threshold, check the opposite half
+    // with a slightly relaxed threshold so a softer or shorter Drop 2 (or Drop 1)
+    // is not missed.
+    if merged.len() == 1 && span >= 48 {
+        let d = merged[0];
+        let after_d = d.end_bar + 8;
+        if after_d + 6 <= last_audible.saturating_sub(4) && d.end_bar < first_bar + (span * 65) / 100 {
+            let back = collect_drop_regions(bars, after_d, last_audible.saturating_sub(4), 0.62, 0.52, 6);
+            if let Some(best_back) = back.into_iter().max_by(|a, b| {
+                drop_score(bars, *a)
+                    .partial_cmp(&drop_score(bars, *b))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            }) {
+                merged.push(best_back);
+            }
+        } else if d.start_bar > first_bar + (span * 55) / 100 && d.start_bar >= first_bar + 16 {
+            let front = collect_drop_regions(bars, first_bar + 4, d.start_bar.saturating_sub(6), 0.62, 0.52, 6);
+            if let Some(best_front) = front.into_iter().max_by(|a, b| {
+                drop_score(bars, *a)
+                    .partial_cmp(&drop_score(bars, *b))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            }) {
+                merged.insert(0, best_front);
+            }
+        }
+    }
+
+    // Avoid mistaking an intro bass groove (e.g. bars 8..32 or 16..32 in a club
+    // extended mix) for Drop 1 when there are at least two real drops later.
+    let intro_end_cap = (first_bar + 36).min(first_bar + (span * 35) / 100);
+    while merged.len() > 2 {
+        let r0 = merged[0];
+        let is_early_intro_groove = r0.start_bar <= first_bar + 20 && r0.end_bar <= intro_end_cap;
+        let is_very_early = r0.start_bar <= first_bar + 4;
+        if is_very_early || is_early_intro_groove {
+            merged.remove(0);
+        } else {
+            break;
+        }
+    }
+
+    if merged.len() <= 2 {
+        return merged;
+    }
+
+    // Choose Drop 1 and Drop 2 with full-song balance so two first-half regions
+    // (or a mid-drop split) cannot starve the second half of a Drop 2 cue.
+    select_balanced_drops(bars, &merged, first_bar, last_audible)
+}
+
+fn collect_drop_regions(
+    bars: &[BarFeature],
+    range_lo: usize,
+    range_hi: usize,
+    total_thresh: f32,
+    low_thresh: f32,
+    min_drop_bars: usize,
+) -> Vec<DropRegion> {
+    let n = bars.len();
+    if range_hi >= n || range_hi <= range_lo + min_drop_bars {
         return Vec::new();
     }
 
     // Per bar, not a moving window: a forward window marks a drop's start
     // and end bars early, which is the bar-off error this is meant to avoid.
     let mut hot = vec![false; n];
-    for i in first_bar..=last_audible {
-        hot[i] = bars[i].total >= 0.74 && bars[i].low >= 0.66;
+    for i in range_lo..=range_hi {
+        hot[i] = bars[i].total >= total_thresh && bars[i].low >= low_thresh;
     }
 
     // Bridge fills/dips of up to 2 bars inside a drop.
-    for i in (first_bar + 1)..last_audible {
+    for i in (range_lo + 1)..range_hi {
         if !hot[i] && hot[i - 1] {
-            if let Some(gap) = (1..=2).find(|&g| i + g <= last_audible && hot[i + g]) {
+            if let Some(gap) = (1..=2).find(|&g| i + g <= range_hi && hot[i + g]) {
                 hot[i..i + gap].fill(true);
             }
         }
     }
 
-    // Collect contiguous regions.
-    let min_drop_bars = if n >= 64 { 8 } else { 4 };
     let mut regions: Vec<DropRegion> = Vec::new();
-    let mut i = first_bar;
-    while i <= last_audible {
+    let mut i = range_lo;
+    while i <= range_hi {
         if !hot[i] {
             i += 1;
             continue;
         }
         let start = i;
-        while i <= last_audible && hot[i] {
+        while i <= range_hi && hot[i] {
             i += 1;
         }
         let end = i;
         if end - start >= min_drop_bars {
-            // Refine start bar to the sharpest low-energy jump near `start`.
-            let refined_start = refine_drop_start(bars, start, first_bar);
+            let refined_start = refine_drop_start(bars, start, range_lo);
             regions.push(DropRegion { start_bar: refined_start, end_bar: end });
         }
     }
@@ -733,25 +799,95 @@ fn find_drop_regions(bars: &[BarFeature], first_bar: usize, last_audible: usize)
         }
         merged.push(r);
     }
-
-    // Avoid mistaking the very first intro bars (bar 0..4) for Drop 1 if there
-    // are real drops later in the track.
-    if merged.len() > 2 && merged[0].start_bar <= first_bar + 4 {
-        merged.remove(0);
-    }
-
-    // Keep the top 2 most energetic/substantial drops in chronological order.
-    if merged.len() > 2 {
-        merged.sort_by(|a, b| {
-            let sa = drop_score(bars, *a);
-            let sb = drop_score(bars, *b);
-            sb.partial_cmp(&sa).unwrap_or(std::cmp::Ordering::Equal)
-        });
-        merged.truncate(2);
-        merged.sort_by_key(|r| r.start_bar);
-    }
-
     merged
+}
+
+/// Picks two chronological drops (`Drop` and `Drop 2`) across the first and
+/// second halves of the track when three or more hot regions exist.
+fn select_balanced_drops(
+    bars: &[BarFeature],
+    merged: &[DropRegion],
+    first_bar: usize,
+    last_audible: usize,
+) -> Vec<DropRegion> {
+    let span = last_audible.saturating_sub(first_bar).max(1);
+    let mid_bar = first_bar + span / 2;
+
+    let front: Vec<DropRegion> = merged.iter().copied().filter(|r| r.start_bar < mid_bar).collect();
+    let back: Vec<DropRegion> = merged.iter().copied().filter(|r| r.start_bar >= mid_bar).collect();
+
+    if !front.is_empty() && !back.is_empty() {
+        // Pick the strongest drop in the first half. If it has a sibling piece
+        // within an 8-bar mid-drop dip before a much wider main breakdown to
+        // Drop 2, extend its end_bar across that dip so Break 2 lands on the
+        // main breakdown.
+        let mut d1 = front
+            .iter()
+            .copied()
+            .max_by(|a, b| {
+                let sa = drop_score(bars, *a) * if a.start_bar >= first_bar + 24 { 1.15 } else { 1.0 };
+                let sb = drop_score(bars, *b) * if b.start_bar >= first_bar + 24 { 1.15 } else { 1.0 };
+                sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .unwrap_or(front[0]);
+
+        // Pick Drop 2 from the back half, preferring substantial drops in the
+        // 55%..85% zone over a late 8-bar outro bass tail or an early mid-track hit.
+        let back_score = |r: DropRegion| -> f32 {
+            let frac = (r.start_bar.saturating_sub(first_bar)) as f32 / span as f32;
+            let len = r.end_bar.saturating_sub(r.start_bar);
+            let zone_mult = if (0.55..=0.84).contains(&frac) && len >= 12 {
+                1.25
+            } else if frac > 0.86 && len <= 10 {
+                0.65
+            } else {
+                1.0
+            };
+            drop_score(bars, r) * zone_mult
+        };
+
+        let d2 = back
+            .iter()
+            .copied()
+            .filter(|r| r.start_bar >= d1.end_bar + 6)
+            .max_by(|a, b| {
+                back_score(*a)
+                    .partial_cmp(&back_score(*b))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .or_else(|| {
+                back.iter().copied().max_by(|a, b| {
+                    back_score(*a)
+                        .partial_cmp(&back_score(*b))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+            })
+            .unwrap_or(back[0]);
+
+        // Merge a short (<= 8 bar) mid-drop dip inside Drop 1 when the main
+        // breakdown to Drop 2 is substantially wider (>= 16 bars).
+        for sibling in merged {
+            if sibling.start_bar > d1.end_bar
+                && sibling.start_bar <= d1.end_bar + 8
+                && sibling.end_bar + 16 <= d2.start_bar
+            {
+                d1.end_bar = sibling.end_bar;
+            }
+        }
+
+        return vec![d1, d2];
+    }
+
+    // Fallback: all regions sit in one half; keep top 2 by score chronologically.
+    let mut ranked = merged.to_vec();
+    ranked.sort_by(|a, b| {
+        drop_score(bars, *b)
+            .partial_cmp(&drop_score(bars, *a))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    ranked.truncate(2);
+    ranked.sort_by_key(|r| r.start_bar);
+    ranked
 }
 
 fn refine_drop_start(bars: &[BarFeature], rough: usize, first_bar: usize) -> usize {
@@ -915,45 +1051,175 @@ fn find_break_between(
     })
 }
 
-/// Finds a melodic/vocal bridge section inside a long breakdown.
-fn find_bridge(
+/// Finds the post-Drop-2 `Bridge` (right before `Outro`) and the `Outro`
+/// mix-out cue point.
+///
+/// Many dance/club tracks step down twice at the end:
+///   `Drop 2` → `Bridge` (8–16 bar wind-down / stripped groove) → `Outro` (final 8–16 bar mix-out).
+/// Tracks that drop straight into a single flat outro get only `Outro`.
+fn find_bridge_and_outro(
     bars: &[BarFeature],
     novelty: &[f32],
-    from_bar: usize,
-    to_bar: usize,
-) -> Option<usize> {
-    if to_bar <= from_bar + 4 {
-        return None;
+    first_bar: usize,
+    last_audible: usize,
+    last_drop: Option<DropRegion>,
+    phrase_anchor: usize,
+) -> (Option<usize>, Option<usize>) {
+    if last_audible <= first_bar + 8 {
+        return (None, None);
     }
-    (from_bar..=to_bar).max_by(|&a, &b| {
-        let sa = novelty[a] + bars[a].mid * 0.4;
-        let sb = novelty[b] + bars[b].mid * 0.4;
-        sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal)
-    })
+
+    let span = last_audible.saturating_sub(first_bar);
+    let mut tail_start = last_drop.map_or(first_bar + (span * 3) / 4, |d| d.end_bar);
+
+    // Kick-only outro: when Drop 2 kept a loud bassline all the way to the end,
+    // scan back up to 32 bars for where mids/highs (melody/vocals) strip away.
+    if last_audible.saturating_sub(tail_start) < 6 {
+        let min_scan = last_drop
+            .map_or(first_bar + (span * 2) / 3, |d| d.start_bar + 12)
+            .max(last_audible.saturating_sub(32));
+        let max_scan = last_audible.saturating_sub(6);
+        if min_scan < max_scan {
+            let mut best_kick_outro = None;
+            let mut best_score = 0.0_f32;
+            for b in min_scan..=max_scan {
+                let prev = mean_bar(&bars[b.saturating_sub(4)..b]);
+                let after = mean_bar(&bars[b..=last_audible]);
+                let mid_drop = (prev.mid - after.mid).max(0.0);
+                let high_drop = (prev.high - after.high).max(0.0);
+                if mid_drop >= 0.14 || (mid_drop + high_drop) >= 0.24 {
+                    let phrase_bonus = phrase_alignment_bonus(b, phrase_anchor);
+                    let score = mid_drop * 1.3 + high_drop * 0.7 + novelty[b] * 0.4 + phrase_bonus;
+                    if score > best_score {
+                        best_score = score;
+                        best_kick_outro = Some(b);
+                    }
+                }
+            }
+            if let Some(found) = best_kick_outro {
+                tail_start = found;
+            }
+        }
+    }
+
+    let outro_hi = last_audible.saturating_sub(4);
+    if tail_start >= outro_hi {
+        return (None, Some(last_audible.saturating_sub(8).max(first_bar + 4)));
+    }
+
+    // First step-down right after the last drop.
+    let first_lo = tail_start.saturating_sub(1).max(first_bar + 4);
+    let first_hi = (tail_start + 6).min(outro_hi);
+    let step1 = (first_lo..=first_hi)
+        .max_by(|&a, &b| {
+            let sa = step_down_score(bars, novelty, a, last_audible, phrase_anchor);
+            let sb = step_down_score(bars, novelty, b, last_audible, phrase_anchor);
+            sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .unwrap_or(tail_start);
+
+    // Look for a second step-down 6..24 bars after `step1` (and near the end of
+    // the track) that separates a `Bridge` wind-down from the final `Outro`.
+    let tail_span = last_audible.saturating_sub(step1);
+    if tail_span >= 14 {
+        let second_lo = (step1 + 6).max(last_audible.saturating_sub(24));
+        let second_hi = (step1 + 24).min(outro_hi);
+        if second_lo <= second_hi {
+            let mut best_second: Option<(usize, f32)> = None;
+            for b in second_lo..=second_hi {
+                let prev = mean_bar(&bars[b.saturating_sub(4)..b]);
+                let next_end = (b + 8).min(last_audible + 1);
+                let next = mean_bar(&bars[b..next_end]);
+                let low_drop = (prev.low - next.low).max(0.0);
+                let mid_drop = (prev.mid - next.mid).max(0.0);
+                let total_drop = (prev.total - next.total).max(0.0);
+                let meaningful = low_drop >= 0.14 || mid_drop >= 0.12 || total_drop >= 0.12;
+                if meaningful {
+                    let score = total_drop * 1.2
+                        + low_drop * 0.9
+                        + mid_drop * 0.8
+                        + novelty[b] * 0.35
+                        + phrase_alignment_bonus(b, phrase_anchor);
+                    if best_second.is_none_or(|(_, s)| score > s) {
+                        best_second = Some((b, score));
+                    }
+                }
+            }
+            if let Some((outro, _)) = best_second {
+                // Keep Bridge 6..24 bars right before Outro; if step1 was much
+                // earlier (e.g. a long post-drop cooldown), pick the clearest
+                // step-down/transition inside `outro - 20 ..= outro - 6`.
+                let bridge = if outro.saturating_sub(step1) <= 24 {
+                    step1
+                } else {
+                    let br_lo = outro.saturating_sub(20).max(step1);
+                    let br_hi = outro.saturating_sub(6).max(br_lo);
+                    (br_lo..=br_hi)
+                        .max_by(|&a, &b| {
+                            let sa = step_down_score(bars, novelty, a, outro, phrase_anchor);
+                            let sb = step_down_score(bars, novelty, b, outro, phrase_anchor);
+                            sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                        .unwrap_or(outro.saturating_sub(8))
+                };
+                return (Some(bridge), Some(outro));
+            }
+        }
+    }
+
+    // Single-step tail: no separate Bridge before Outro.
+    // If `step1` landed very early (> 32 bars from the end), look for a later
+    // clear outro drop near the end of the track.
+    if last_audible.saturating_sub(step1) > 32 {
+        let late_lo = last_audible.saturating_sub(24).max(step1 + 6);
+        if late_lo <= outro_hi {
+            if let Some(late_outro) = (late_lo..=outro_hi).max_by(|&a, &b| {
+                let sa = step_down_score(bars, novelty, a, last_audible, phrase_anchor);
+                let sb = step_down_score(bars, novelty, b, last_audible, phrase_anchor);
+                sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal)
+            }) {
+                let br_lo = late_outro.saturating_sub(16).max(step1);
+                let br_hi = late_outro.saturating_sub(6).max(br_lo);
+                let bridge = (br_lo..=br_hi)
+                    .max_by(|&a, &b| {
+                        let sa = novelty[a] + phrase_alignment_bonus(a, phrase_anchor);
+                        let sb = novelty[b] + phrase_alignment_bonus(b, phrase_anchor);
+                        sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .unwrap_or(br_lo);
+                return (Some(bridge), Some(late_outro));
+            }
+        }
+    }
+
+    (None, Some(step1))
 }
 
-/// Finds the Outro mix-out cue point.
-fn find_outro(
+fn step_down_score(
     bars: &[BarFeature],
     novelty: &[f32],
-    after_last_drop: usize,
-    last_audible: usize,
-) -> Option<usize> {
-    if last_audible <= 8 {
-        return None;
+    bar: usize,
+    limit: usize,
+    phrase_anchor: usize,
+) -> f32 {
+    let prev = bars[bar.saturating_sub(1)];
+    let curr = bars[bar];
+    let prev4 = mean_bar(&bars[bar.saturating_sub(4)..bar]);
+    let next4 = mean_bar(&bars[bar..(bar + 4).min(limit + 1)]);
+    let edge = (prev.total - curr.total).max(0.0) + 0.5 * (prev.low - curr.low).max(0.0);
+    let sustained = (prev4.total - next4.total).max(0.0) + 0.4 * (prev4.mid - next4.mid).max(0.0);
+    edge + sustained * 0.6 + novelty[bar] * 0.4 + phrase_alignment_bonus(bar, phrase_anchor)
+}
+
+fn phrase_alignment_bonus(bar: usize, anchor: usize) -> f32 {
+    let dist = bar.abs_diff(anchor);
+    if dist % 8 == 0 {
+        0.22
+    } else if dist % 4 == 0 {
+        0.10
+    } else {
+        0.0
     }
-    let lo = after_last_drop.min(last_audible.saturating_sub(4));
-    let hi = last_audible.saturating_sub(4).max(lo);
-    if lo >= hi {
-        return Some(last_audible.saturating_sub(8));
-    }
-    // Look for the sharpest step-down in total/mid energy near `after_last_drop`.
-    let search_hi = (lo + 16).min(hi);
-    (lo..=search_hi).max_by(|&a, &b| {
-        let step_a = (bars[a.saturating_sub(1)].total - bars[a].total).max(0.0) + novelty[a] * 0.5;
-        let step_b = (bars[b.saturating_sub(1)].total - bars[b].total).max(0.0) + novelty[b] * 0.5;
-        step_a.partial_cmp(&step_b).unwrap_or(std::cmp::Ordering::Equal)
-    })
 }
 
 /// Removes overlapping candidates while allowing `Fake` cues to sit 1–3 bars
@@ -1026,13 +1292,14 @@ fn fill_to_eight(
         }
 
         // Prefer the highest-novelty 4-bar/8-bar boundary near the middle of the gap.
+        let phrase_anchor = first_drop.map_or(first_bar, |d| d.start_bar);
         let pick = (lo..=hi)
             .filter(|&bar| selected.iter().all(|c| c.bar.abs_diff(bar) >= 2 && c.position_ms != bars[bar].start_ms))
             .max_by(|&x, &y| {
                 let dist_x = x.abs_diff(mid) as f32 / (b - a).max(1) as f32;
                 let dist_y = y.abs_diff(mid) as f32 / (b - a).max(1) as f32;
-                let sx = novelty[x] + if (x.saturating_sub(first_bar)) % 8 == 0 { 0.25 } else { 0.0 } - dist_x * 0.4;
-                let sy = novelty[y] + if (y.saturating_sub(first_bar)) % 8 == 0 { 0.25 } else { 0.0 } - dist_y * 0.4;
+                let sx = novelty[x] + phrase_alignment_bonus(x, phrase_anchor) - dist_x * 0.4;
+                let sy = novelty[y] + phrase_alignment_bonus(y, phrase_anchor) - dist_y * 0.4;
                 sx.partial_cmp(&sy).unwrap_or(std::cmp::Ordering::Equal)
             });
 
@@ -1091,9 +1358,7 @@ fn label_for_gap_bar(
                 if !has("Build 2") && d2.start_bar.saturating_sub(bar) <= 10 {
                     return ("Build 2".into(), COLOR_BUILD);
                 }
-                if !has("Bridge") {
-                    return ("Bridge".into(), COLOR_BRIDGE);
-                }
+                return ("Section".into(), COLOR_BREAK);
             }
         }
         if bar >= d2.start_bar && bar < d2.end_bar {
@@ -1102,10 +1367,20 @@ fn label_for_gap_bar(
             }
             return ("Drop 2C".into(), COLOR_DROP_B);
         }
+        if bar >= d2.end_bar {
+            let outro_bar = existing.iter().find(|c| c.label.eq_ignore_ascii_case("Outro")).map(|c| c.bar);
+            if !has("Bridge") && outro_bar.is_some_and(|o| bar < o) {
+                return ("Bridge".into(), COLOR_BRIDGE);
+            }
+        }
     }
 
     let frac = bar as f32 / last_audible.max(1) as f32;
     if frac >= 0.78 {
+        let outro_bar = existing.iter().find(|c| c.label.eq_ignore_ascii_case("Outro")).map(|c| c.bar);
+        if !has("Bridge") && outro_bar.is_some_and(|o| bar < o) {
+            return ("Bridge".into(), COLOR_BRIDGE);
+        }
         if !has("Outro") {
             return ("Outro".into(), COLOR_OUTRO);
         }
@@ -1113,7 +1388,7 @@ fn label_for_gap_bar(
             return ("Outro B".into(), COLOR_OUTRO);
         }
     }
-    if !has("Bridge") && (0.45..0.85).contains(&frac) {
+    if !has("Bridge") && (0.70..0.92).contains(&frac) {
         return ("Bridge".into(), COLOR_BRIDGE);
     }
     if !has("Bass") && frac < 0.35 {
@@ -1335,5 +1610,115 @@ mod tests {
         let cues = detect_arrangement_cues(&frames, &[], 240_000, 12_800);
         assert_eq!(cues.len(), 8);
         assert_eq!(cues[0].label, "Intro");
+    }
+
+    fn grid_for_bars(total_bars: u32, bar_ms: u32) -> Vec<ArrangementBeat> {
+        (0..total_bars * 4)
+            .map(|i| ArrangementBeat {
+                beat_number: (i % 4 + 1) as u16,
+                time_ms: i * bar_ms / 4,
+            })
+            .collect()
+    }
+
+    /// Extended club track with a loud intro bass groove (bars 16..32), a
+    /// mid-drop 8-bar switchup inside Drop 1, Drop 2 at 120, Bridge at 160,
+    /// and Outro at 168: intro bass must not hijack Drop 1, and Bridge must
+    /// sit right before Outro.
+    #[test]
+    fn intro_bass_groove_does_not_hijack_drops_and_bridge_precedes_outro() {
+        let bar_ms = 1_875_u32;
+        let total_bars = 176_u32;
+        let beats = grid_for_bars(total_bars, bar_ms);
+        let frames: Vec<BandFrame> = (0..total_bars)
+            .flat_map(|bar| {
+                let f = match bar {
+                    0..16 => BandFrame { low: 0.12, mid: 0.25, high: 0.35 },
+                    16..32 => BandFrame { low: 0.92, mid: 0.55, high: 0.45 }, // Intro bass groove
+                    32..48 => BandFrame { low: 0.15, mid: 0.55, high: 0.40 }, // Break 1
+                    48..64 => BandFrame { low: 0.96, mid: 0.88, high: 0.82 }, // Drop 1A
+                    64..72 => BandFrame { low: 0.18, mid: 0.80, high: 0.65 }, // 8-bar mid-drop dip
+                    72..88 => BandFrame { low: 0.95, mid: 0.86, high: 0.80 }, // Drop 1B
+                    88..120 => BandFrame { low: 0.16, mid: 0.65, high: 0.50 }, // Break 2
+                    120..160 => BandFrame { low: 0.97, mid: 0.90, high: 0.84 }, // Drop 2
+                    160..168 => BandFrame { low: 0.65, mid: 0.45, high: 0.55 }, // Bridge
+                    _ => BandFrame { low: 0.12, mid: 0.30, high: 0.40 },        // Outro
+                };
+                [f; 4]
+            })
+            .collect();
+
+        let cues = detect_arrangement_cues(&frames, &beats, total_bars * bar_ms, 12_800);
+        let bar_of = |label: &str| cues.iter().find(|c| c.label == label).map(|c| c.position_ms / bar_ms);
+        assert_eq!(cues.len(), 8, "{cues:?}");
+        assert_eq!(bar_of("Intro"), Some(0), "{cues:?}");
+        assert_eq!(bar_of("Drop"), Some(48), "{cues:?}");
+        assert_eq!(bar_of("Break 2"), Some(88), "{cues:?}");
+        assert_eq!(bar_of("Drop 2"), Some(120), "{cues:?}");
+        assert_eq!(bar_of("Bridge"), Some(160), "{cues:?}");
+        assert_eq!(bar_of("Outro"), Some(168), "{cues:?}");
+    }
+
+    /// Three-drop club track (drops at 32, 56, 80, Bridge at 96, Outro at 104):
+    /// Drop 2 must cover the back half (bar 80) instead of collapsing into bar 56.
+    #[test]
+    fn three_drop_track_places_drop_two_bridge_and_outro_in_second_half() {
+        let bar_ms = 1_920_u32;
+        let total_bars = 112_u32;
+        let beats = grid_for_bars(total_bars, bar_ms);
+        let frames: Vec<BandFrame> = (0..total_bars)
+            .flat_map(|bar| {
+                let f = match bar {
+                    0..8 => BandFrame { low: 0.12, mid: 0.30, high: 0.30 },
+                    8..16 => BandFrame { low: 0.85, mid: 0.48, high: 0.35 },
+                    16..32 => BandFrame { low: 0.08, mid: 0.62, high: 0.65 },
+                    32..48 => BandFrame { low: 0.96, mid: 0.88, high: 0.80 }, // Drop 1
+                    48..56 => BandFrame { low: 0.20, mid: 0.72, high: 0.65 },
+                    56..72 => BandFrame { low: 0.95, mid: 0.86, high: 0.78 }, // Mid drop
+                    72..80 => BandFrame { low: 0.20, mid: 0.75, high: 0.70 }, // Break 2
+                    80..96 => BandFrame { low: 0.94, mid: 0.88, high: 0.82 }, // Drop 2
+                    96..104 => BandFrame { low: 0.56, mid: 0.52, high: 0.50 }, // Bridge
+                    _ => BandFrame { low: 0.48, mid: 0.30, high: 0.25 },       // Outro
+                };
+                [f; 4]
+            })
+            .collect();
+
+        let cues = detect_arrangement_cues(&frames, &beats, total_bars * bar_ms, 12_500);
+        let bar_of = |label: &str| cues.iter().find(|c| c.label == label).map(|c| c.position_ms / bar_ms);
+        assert_eq!(cues.len(), 8, "{cues:?}");
+        assert_eq!(bar_of("Drop"), Some(32), "{cues:?}");
+        assert_eq!(bar_of("Drop 2"), Some(80), "{cues:?}");
+        assert_eq!(bar_of("Bridge"), Some(96), "{cues:?}");
+        assert_eq!(bar_of("Outro"), Some(104), "{cues:?}");
+    }
+
+    /// Track where Drop 2 is noticeably softer than Drop 1 still recovers Drop 2
+    /// and a kick-only Outro where mids/highs strip away while bass continues.
+    #[test]
+    fn recovers_softer_drop_two_and_kick_only_outro() {
+        let bar_ms = 1_875_u32;
+        let total_bars = 128_u32;
+        let beats = grid_for_bars(total_bars, bar_ms);
+        let frames: Vec<BandFrame> = (0..total_bars)
+            .flat_map(|bar| {
+                let f = match bar {
+                    0..16 => BandFrame { low: 0.20, mid: 0.25, high: 0.35 },
+                    16..32 => BandFrame { low: 0.14, mid: 0.55, high: 0.50 },
+                    32..64 => BandFrame { low: 0.98, mid: 0.95, high: 0.90 }, // Loud Drop 1
+                    64..80 => BandFrame { low: 0.15, mid: 0.50, high: 0.45 }, // Break 2
+                    80..112 => BandFrame { low: 0.62, mid: 0.72, high: 0.70 }, // Softer Drop 2
+                    _ => BandFrame { low: 0.60, mid: 0.22, high: 0.25 },       // Kick-only Outro
+                };
+                [f; 4]
+            })
+            .collect();
+
+        let cues = detect_arrangement_cues(&frames, &beats, total_bars * bar_ms, 12_800);
+        let bar_of = |label: &str| cues.iter().find(|c| c.label == label).map(|c| c.position_ms / bar_ms);
+        assert_eq!(cues.len(), 8, "{cues:?}");
+        assert_eq!(bar_of("Drop"), Some(32), "{cues:?}");
+        assert_eq!(bar_of("Drop 2"), Some(80), "{cues:?}");
+        assert_eq!(bar_of("Outro"), Some(112), "{cues:?}");
     }
 }
