@@ -279,6 +279,7 @@ function AppBody() {
   // error over something nobody asked to hear.
   const [playerTrack, setPlayerTrack] = useState<RowDto | null>(null);
   const [autoCuesOpen, setAutoCuesOpen] = useState(false);
+  const [skipExistingHotCues, setSkipExistingHotCues] = useState(true);
   const [autoCueScan, setAutoCueScan] = useState<AutoCueScanProgress | null>(null);
   const [autoCueScanning, setAutoCueScanning] = useState(false);
   const [autoPreviewIntent, setAutoPreviewIntent] = useState<{ trackId: string; n: number } | null>(null);
@@ -3325,7 +3326,7 @@ function AppBody() {
     void (async () => {
       try {
         const backend = await getBackend();
-        const res = await backend.scanAllAutoCues?.(force);
+        const res = await backend.scanAllAutoCues?.(force, skipExistingHotCues);
         if (res) setAutoCueScan(res);
       } catch {
         // Ignore background scan errors (e.g. when no library is loaded yet).
@@ -3333,7 +3334,7 @@ function AppBody() {
         setAutoCueScanning(false);
       }
     })();
-  }, []);
+  }, [skipExistingHotCues]);
 
   useEffect(() => {
     let live = true;
@@ -4025,8 +4026,11 @@ function AppBody() {
         open={autoCuesOpen}
         onClose={closeAutoCues}
         readOnly={readOnly}
+        libraryGeneration={libraryGeneration}
         scanProgress={autoCueScan}
         scanning={autoCueScanning}
+        skipExistingHotCues={skipExistingHotCues}
+        onSkipExistingHotCuesChange={setSkipExistingHotCues}
         onScanAll={triggerAutoCueScan}
         onPreviewTrack={previewAutoCueTrack}
         onReport={report}

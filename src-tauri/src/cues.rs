@@ -802,14 +802,40 @@ fn compute_auto_cues_for_row(
     (track_id, cues)
 }
 
-/// Scans every track in the loaded library and caches 8 arrangement-based cue
-/// points per track for preview. Does NOT modify the database until the user
-/// clicks "Add as Hot Cues".
+/// Auto Cues replaces only pads A–H. Memory cues and other pads are preserved.
+pub(crate) fn existing_auto_hot_cues(cues: &[Cue]) -> usize {
+    cues.iter().filter(|cue| matches!(cue.hot_letter(), Some('A'..='H'))).count()
+}
+
+/// Snapshot the eligible rows before opening any audio files. A previous
+/// deck preview of a skipped track must not make it into the bulk results.
+fn auto_cue_scan_rows(
+    library: &rbl_index::Library,
+    cache: &mut std::collections::HashMap<String, Vec<AutoCueDto>>,
+    only_empty: bool,
+) -> Vec<rbl_index::Row> {
+    let cues = library.cues();
+    let mut rows = Vec::with_capacity(library.len());
+    for (row, id) in (0..).zip(&library.ids) {
+        if only_empty && existing_auto_hot_cues(cues.of(row)) > 0 {
+            if !cache.is_empty() {
+                cache.remove(&id.to_string());
+            }
+            continue;
+        }
+        rows.push(row);
+    }
+    rows
+}
+
+/// Scans eligible tracks and caches arrangement-based cue points for preview.
+/// The database changes only when the user clicks "Add as Hot Cues".
 #[tauri::command]
 pub async fn scan_all_auto_cues<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     state: State<'_, Arc<AppState>>,
     force: Option<bool>,
+    only_without_hot_cues: Option<bool>,
 ) -> AppResult<AutoCueScanProgressDto> {
     let library = state.library()?;
     let share = state.share_root();
@@ -818,27 +844,30 @@ pub async fn scan_all_auto_cues<R: tauri::Runtime>(
     let app_bg = app.clone();
 
     blocking("scan_all_auto_cues", move || {
-        let total = u32::try_from(library.ids.len()).unwrap_or(u32::MAX);
-        if force {
-            state_bg.auto_cues.write().clear();
-        }
-        let existing_keys: std::collections::HashSet<String> = if force {
-            std::collections::HashSet::new()
-        } else {
-            state_bg.auto_cues.read().keys().cloned().collect()
+        let rows = {
+            let mut cache = state_bg.auto_cues.write();
+            if force {
+                cache.clear();
+            }
+            auto_cue_scan_rows(&library, &mut cache, only_without_hot_cues.unwrap_or(false))
         };
+        let total = u32::try_from(rows.len()).unwrap_or(u32::MAX);
+        let _ = tauri::Emitter::emit(
+            &app_bg,
+            "auto-cues:progress",
+            AutoCueScanProgressDto { scanned: 0, total, done: false },
+        );
 
         let mut batch: Vec<(String, Vec<AutoCueDto>)> = Vec::with_capacity(4);
 
-        for row in 0..library.ids.len() {
-            let id_str = library.ids[row].to_string();
-            if !existing_keys.contains(&id_str) {
-                let (_, cues) = compute_auto_cues_for_row(&state_bg, &library, &share, row);
-                batch.push((id_str, cues));
+        for (index, row) in rows.into_iter().enumerate() {
+            let row = row as usize;
+            if force || !state_bg.auto_cues.read().contains_key(&library.ids[row].to_string()) {
+                batch.push(compute_auto_cues_for_row(&state_bg, &library, &share, row));
             }
             // Each track is a full decode now: report progress often.
             if batch.len() >= 4 {
-                let scanned = u32::try_from(row + 1).unwrap_or(u32::MAX);
+                let scanned = u32::try_from(index + 1).unwrap_or(u32::MAX);
                 let mut cache = state_bg.auto_cues.write();
                 for (id, cues) in batch.drain(..) {
                     cache.insert(id, cues);
@@ -924,11 +953,7 @@ pub async fn list_auto_cues(
             if cues.is_empty() {
                 continue;
             }
-            let existing_hot = library
-                .cues_of(row)
-                .iter()
-                .filter(|c| !c.is_memory() && c.hot_letter().is_some_and(|ch| ('A'..='H').contains(&ch)))
-                .count();
+            let existing_hot = existing_auto_hot_cues(library.cues().of(row));
             let existing_hot = u32::try_from(existing_hot).unwrap_or(u32::MAX);
             if existing_hot == 0 {
                 without_hot_cues += 1;
@@ -993,7 +1018,9 @@ pub async fn apply_auto_cues<R: tauri::Runtime>(
     let (result, changed_ids) = blocking("apply_auto_cues", move || {
         let target_ids: Vec<String> = match tracks {
             Some(ids) => ids,
-            None => library.ids.iter().map(ToString::to_string).collect(),
+            // Unchecking Skip after a filtered scan must not decode and
+            // overwrite tracks the user never saw in the preview.
+            None => writing.auto_cues.read().keys().cloned().collect(),
         };
 
         // Resolve cue specs for each target track before acquiring the write gate.
@@ -1005,15 +1032,9 @@ pub async fn apply_auto_cues<R: tauri::Runtime>(
                 skipped_tracks += 1;
                 continue;
             };
-            if only_empty {
-                let has_hot = library
-                    .cues_of(row)
-                    .iter()
-                    .any(|c| !c.is_memory() && c.hot_letter().is_some_and(|ch| ('A'..='H').contains(&ch)));
-                if has_hot {
-                    skipped_tracks += 1;
-                    continue;
-                }
+            if only_empty && existing_auto_hot_cues(library.cues().of(row)) > 0 {
+                skipped_tracks += 1;
+                continue;
             }
             let cached = writing.auto_cues.read().get(&track_id).cloned();
             let auto_cues = if let Some(cues) = cached { cues } else {
@@ -1144,6 +1165,27 @@ mod tests {
 
     fn kind(json: &str) -> Result<CueKind, serde_json::Error> {
         serde_json::from_str(json)
+    }
+
+    #[test]
+    fn auto_cue_scan_skips_existing_pads_before_decoding_and_keeps_memory_cues() {
+        let f = open();
+        let hot = f.library.row_of(&track_id(1)).unwrap();
+        let memory = f.library.row_of(&track_id(2)).unwrap();
+        let pad = Cue { kind: Cue::kind_of_letter('H').unwrap(), ..Cue::default() };
+        f.library.set_cues_of(hot, vec![pad]);
+        f.library.set_cues_of(memory, vec![Cue::default()]);
+        let mut cache = std::collections::HashMap::from([(track_id(1), vec![]), (track_id(2), vec![])]);
+
+        let full = auto_cue_scan_rows(&f.library, &mut cache, false);
+        assert_eq!(full.len(), f.library.len());
+        assert_eq!(cache.len(), 2);
+
+        let filtered = auto_cue_scan_rows(&f.library, &mut cache, true);
+        assert!(!filtered.contains(&hot));
+        assert!(filtered.contains(&memory));
+        assert!(!cache.contains_key(&track_id(1)));
+        assert!(cache.contains_key(&track_id(2)));
     }
 
     #[test]

@@ -472,7 +472,8 @@ async function realBackend(): Promise<Backend> {
     switchLibrary: (masterDb) => invoke<void>("switch_library", { masterDb }),
     onCuesChanged: (listener) => subscribe<string>("cues:changed", listener),
     onAutoCuesProgress: (listener) => subscribe<AutoCueScanProgress>("auto-cues:progress", listener),
-    scanAllAutoCues: (force) => invoke<AutoCueScanProgress>("scan_all_auto_cues", { force: force ?? false }),
+    scanAllAutoCues: (force = false, onlyWithoutHotCues = false) =>
+      invoke<AutoCueScanProgress>("scan_all_auto_cues", { force, onlyWithoutHotCues }),
     getTrackAutoCues: (track) => invoke<AutoCue[]>("get_track_auto_cues", { track }),
     listAutoCues: (options) =>
       invoke<AutoCuePage>("list_auto_cues", {

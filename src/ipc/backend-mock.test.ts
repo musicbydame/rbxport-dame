@@ -10,6 +10,26 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createMockBackend } from "./backend-mock";
 import { TREE_ROOT } from "./types";
 
+describe("Auto Cues scans", () => {
+  it("skips existing pads, keeps memory-only tracks and limits bulk apply to scanned tracks", async () => {
+    const backend = createMockBackend({ trackCount: 2, writable: true });
+    const existing = await backend.trackCues("100000");
+    for (const cue of await backend.trackCues("100001")) {
+      if (!cue.memory) await backend.edits.deleteCue(cue.id);
+    }
+    // A cached deck preview must not carry a skipped track into the batch.
+    await backend.getTrackAutoCues!("100000");
+    expect(await backend.scanAllAutoCues!(false, true)).toEqual({ scanned: 1, total: 1, done: true });
+    expect((await backend.listAutoCues!()).items.map(item => item.trackId)).toEqual(["100001"]);
+
+    expect((await backend.applyAutoCues!({ onlyWithoutHotCues: false })).appliedTracks).toBe(1);
+    expect(await backend.trackCues("100000")).toEqual(existing);
+    expect(await backend.scanAllAutoCues!(true, true)).toEqual({ scanned: 0, total: 0, done: true });
+    expect((await backend.listAutoCues!()).items).toEqual([]);
+    expect(await backend.scanAllAutoCues!(true, false)).toEqual({ scanned: 2, total: 2, done: true });
+  });
+});
+
 describe("USB-only playlist files", () => {
   it("refreshes already loaded paired device grids after edit, undo and redo", async () => {
     const backend = createMockBackend({ trackCount: 20 });

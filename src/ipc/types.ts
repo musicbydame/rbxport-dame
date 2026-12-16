@@ -413,8 +413,8 @@ export interface Backend {
    */
   onAutoCuesProgress?(listener: (progress: AutoCueScanProgress) => void): () => void;
 
-  /** Scans every track in the library for 8 arrangement cue points (preview cache only). */
-  scanAllAutoCues?(force?: boolean): Promise<AutoCueScanProgress>;
+  /** Scan eligible tracks for arrangement cue points. Force refreshes the preview cache. */
+  scanAllAutoCues?(force?: boolean, onlyWithoutHotCues?: boolean): Promise<AutoCueScanProgress>;
 
   /** Returns the 8 arrangement preview cues for a single track. */
   getTrackAutoCues?(track: string): Promise<AutoCue[]>;

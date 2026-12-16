@@ -11,8 +11,11 @@ export interface AutoCuesDialogProps {
   open: boolean;
   onClose: () => void;
   readOnly: boolean;
+  libraryGeneration: number;
   scanProgress: AutoCueScanProgress | null;
   scanning: boolean;
+  skipExistingHotCues: boolean;
+  onSkipExistingHotCuesChange: (skip: boolean) => void;
   onScanAll: (force?: boolean) => void;
   /** Load a track into Deck A and open it directly in Auto Cues preview mode. */
   onPreviewTrack: (track: TrackAutoCues) => void;
@@ -23,15 +26,17 @@ export function AutoCuesDialog({
   open,
   onClose,
   readOnly,
+  libraryGeneration,
   scanProgress,
   scanning,
+  skipExistingHotCues,
+  onSkipExistingHotCuesChange,
   onScanAll,
   onPreviewTrack,
   onReport,
 }: AutoCuesDialogProps) {
   const [query, setQuery] = useState("");
   const [onlyWithoutHot, setOnlyWithoutHot] = useState(false);
-  const [skipExistingOnApplyAll, setSkipExistingOnApplyAll] = useState(true);
   const [offset, setOffset] = useState(0);
   const [page, setPage] = useState<AutoCuePage | null>(null);
   const [loading, setLoading] = useState(false);
@@ -60,13 +65,12 @@ export function AutoCuesDialog({
     }
   }, [query, offset, onlyWithoutHot]);
 
-  // Each list call walks the whole library, so a running scan refreshes the
-  // page every ~500 tracks rather than on every 64-track progress event.
+  // Each list call walks the whole library, so refresh every ~500 tracks.
   const scanStep = Math.floor((scanProgress?.scanned ?? 0) / 512);
   useEffect(() => {
     if (!open) return;
     void loadPage();
-  }, [open, loadPage, scanProgress?.done, scanStep]);
+  }, [open, loadPage, libraryGeneration, scanProgress?.done, scanStep]);
 
   useEffect(() => {
     if (!open) return;
@@ -109,7 +113,7 @@ export function AutoCuesDialog({
     try {
       const backend = await getBackend();
       const res = await backend.applyAutoCues?.({
-        onlyWithoutHotCues: skipExistingOnApplyAll,
+        onlyWithoutHotCues: skipExistingHotCues,
       });
       const msg = res
         ? `Applied ${res.totalCues} hot cues across ${res.appliedTracks} track${res.appliedTracks === 1 ? "" : "s"}${res.skippedTracks > 0 ? ` (${res.skippedTracks} skipped)` : ""}.`
@@ -124,12 +128,20 @@ export function AutoCuesDialog({
     }
   };
 
-  const scanned = scanProgress?.scanned ?? page?.totalScanned ?? 0;
-  const total = scanProgress?.total ?? page?.totalLibrary ?? 0;
+  const scanned = scanning ? scanProgress?.scanned ?? 0 : page?.totalScanned ?? 0;
+  const total = scanProgress?.total ?? 0;
   const pct = total > 0 ? Math.min(100, Math.round((scanned / total) * 100)) : 0;
-  const targetApplyCount = skipExistingOnApplyAll
+  const targetApplyCount = skipExistingHotCues
     ? (page?.withoutHotCues ?? 0)
     : (page?.totalScanned ?? 0);
+  let emptyMessage = "No scanned tracks match this filter.";
+  if (scanning) {
+    emptyMessage = "Scanning tracks…";
+  } else if (scanProgress?.done && total === 0 && scanned === 0 && page?.totalLibrary && skipExistingHotCues) {
+    emptyMessage = 'All tracks already have hot cues. Turn off "Skip tracks with existing hot cues" and scan again to include them.';
+  } else if (scanned === 0) {
+    emptyMessage = 'Click "Scan All Tracks" to detect arrangement cue points.';
+  }
 
   return (
     <div
@@ -149,7 +161,7 @@ export function AutoCuesDialog({
             <span className={styles.subtitle}>
               {scanning
                 ? `Scanning tracks… ${scanned} / ${total} (${pct}%)`
-                : `${scanned} / ${total} tracks scanned · ${page?.withoutHotCues ?? 0} without hot cues`}
+                : `${scanned} tracks scanned · ${page?.withoutHotCues ?? 0} without hot cues`}
             </span>
           </div>
           <div className={styles.headerActions}>
@@ -158,7 +170,10 @@ export function AutoCuesDialog({
               className={styles.button}
               data-testid="rescan-all-auto-cues"
               disabled={scanning}
-              onClick={() => onScanAll(true)}
+              onClick={() => {
+                setOffset(0);
+                onScanAll(true);
+              }}
             >
               {scanning ? "Scanning…" : scanned === 0 ? "Scan All Tracks" : "Rescan All"}
             </button>
@@ -208,11 +223,7 @@ export function AutoCuesDialog({
           {loading && !page ? (
             <div className={styles.empty}>Loading scanned arrangement cues…</div>
           ) : !page || page.items.length === 0 ? (
-            <div className={styles.empty}>
-              {scanned === 0
-                ? 'Click "Scan All Tracks" to detect 8 arrangement cue points for every track.'
-                : "No scanned tracks match this filter."}
-            </div>
+            <div className={styles.empty}>{emptyMessage}</div>
           ) : (
             page.items.map((item) => (
               <div key={item.trackId} className={styles.row} data-testid={`auto-cue-row-${item.trackId}`}>
@@ -294,8 +305,8 @@ export function AutoCuesDialog({
             <label className={styles.toggle}>
               <input
                 type="checkbox"
-                checked={skipExistingOnApplyAll}
-                onChange={(e) => setSkipExistingOnApplyAll(e.target.checked)}
+                checked={skipExistingHotCues}
+                onChange={(e) => onSkipExistingHotCuesChange(e.target.checked)}
               />
               Skip tracks with existing hot cues
             </label>

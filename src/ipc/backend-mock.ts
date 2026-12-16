@@ -1936,6 +1936,8 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     cueStore.set(trackId, made);
     return made;
   };
+  const existingAutoHotCues = (trackId: string): number =>
+    cuesOf(trackId).filter(c => !c.memory && "ABCDEFGH".includes(c.letter)).length;
   /** The row's badges follow its cues, in slot order as the backend sends them. */
   const syncRow = (trackId: string) => {
     const row = all[Number.parseInt(trackId, 10) - 100000];
@@ -3804,14 +3806,20 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       autoCueProgressListeners.add(listener);
       return () => autoCueProgressListeners.delete(listener);
     },
-    scanAllAutoCues: (force) => {
+    scanAllAutoCues: (force, onlyWithoutHotCues) => {
       if (force) autoCueStore.clear();
+      let total = 0;
       for (const row of all) {
+        if (onlyWithoutHotCues && existingAutoHotCues(row.id) > 0) {
+          autoCueStore.delete(row.id);
+          continue;
+        }
+        total++;
         if (!autoCueStore.has(row.id)) {
           autoCueStore.set(row.id, mockArrangementCues(row.durationSec * 1000));
         }
       }
-      const summary = { scanned: all.length, total: all.length, done: true };
+      const summary = { scanned: total, total, done: true };
       for (const listener of autoCueProgressListeners) listener(summary);
       return wait(summary);
     },
@@ -3833,7 +3841,7 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       for (const row of all) {
         const cues = autoCueStore.get(row.id);
         if (!cues || cues.length === 0) continue;
-        const existingHotCues = cuesOf(row.id).filter((c) => !c.memory && "ABCDEFGH".includes(c.letter)).length;
+        const existingHotCues = existingAutoHotCues(row.id);
         if (existingHotCues === 0) withoutHotCues += 1;
         if (onlyEmpty && existingHotCues > 0) continue;
         if (q && !row.title.toLowerCase().includes(q) && !row.artist.toLowerCase().includes(q)) continue;
@@ -3856,14 +3864,13 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       });
     },
     applyAutoCues: async (options) => {
-      const ids = options?.tracks ?? all.map((r) => r.id);
+      const ids = options?.tracks ?? [...autoCueStore.keys()];
       const onlyEmpty = options?.onlyWithoutHotCues ?? false;
       let appliedTracks = 0;
       let totalCues = 0;
       let skippedTracks = 0;
       for (const id of ids) {
-        const existingHot = cuesOf(id).filter((c) => !c.memory && "ABCDEFGH".includes(c.letter)).length;
-        if (onlyEmpty && existingHot > 0) {
+        if (onlyEmpty && existingAutoHotCues(id) > 0) {
           skippedTracks += 1;
           continue;
         }
