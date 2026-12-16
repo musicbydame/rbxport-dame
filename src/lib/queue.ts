@@ -85,19 +85,13 @@ export function enqueue(state: QueueState, items: readonly QueueItem[]): QueueSt
   return { ...state, pending: [...state.pending, ...fresh], cancelling: false };
 }
 
-/**
- * Puts a track at the head of the queue to be drawn as it is analysed: the
- * one a deck has just loaded. A track already waiting moves up and keeps the
- * settings it was queued with; one already being analysed is left to finish.
- */
-export function prioritise(state: QueueState, item: QueueItem): QueueState {
-  if (state.running.some((i) => i.id === item.id)) return state;
-  const waiting = state.pending.find((i) => i.id === item.id);
-  const first = { ...(waiting ?? item), drawing: true };
+/** A loaded track can move up an existing batch but can never join it. */
+export function prioritise(state: QueueState, id: string): QueueState {
+  const waiting = state.pending.find((i) => i.id === id);
+  if (!waiting) return state;
   return {
     ...state,
-    pending: [first, ...state.pending.filter((i) => i.id !== item.id)],
-    cancelling: false,
+    pending: [{ ...waiting, drawing: true }, ...state.pending.filter((i) => i.id !== id)],
   };
 }
 

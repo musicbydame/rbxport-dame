@@ -68,7 +68,7 @@ export interface SimplePlayerProps {
   drawn: boolean;
   /** Auto-cue preview & apply controls for Simple Player view. */
   previewingAutoCues?: boolean;
-  hasAutoCues?: boolean;
+  loadingAutoCues?: boolean;
   canApplyAutoCues?: boolean;
   onTogglePreviewAutoCues?: () => void;
   onApplyAutoCues?: () => void;
@@ -79,7 +79,7 @@ export const SimplePlayer = memo(function SimplePlayer({
   playing, idle, onToggle, positionSource, total, bpmX100, baseBpmX100, onBpmChange, cues, grid, cuePoint,
   overviewRef, overview, overviewHead, scrubFill, scrubPress,
   onEject, onLoadSelected, drawn,
-  previewingAutoCues = false, hasAutoCues = false, canApplyAutoCues = false,
+  previewingAutoCues = false, loadingAutoCues = false, canApplyAutoCues = false,
   onTogglePreviewAutoCues, onApplyAutoCues,
 }: SimplePlayerProps) {
 
@@ -219,7 +219,7 @@ export const SimplePlayer = memo(function SimplePlayer({
             ))}
           </span>
           <span className={styles.fieldRow}>
-            {track && hasAutoCues ? (
+            {track && onTogglePreviewAutoCues ? (
               previewingAutoCues ? (
                 <>
                   <button
@@ -243,9 +243,10 @@ export const SimplePlayer = memo(function SimplePlayer({
                 <button
                   type="button"
                   className={styles.autoBtn}
+                  disabled={loadingAutoCues}
                   onClick={onTogglePreviewAutoCues}
                 >
-                  PREVIEW CUES
+                  {loadingAutoCues ? "LOADING CUES…" : "PREVIEW CUES"}
                 </button>
               )
             ) : null}

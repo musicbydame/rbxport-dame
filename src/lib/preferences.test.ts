@@ -73,11 +73,14 @@ describe("sanitisePreferences", () => {
     expect(sanitisePreferences({ djSystem: { autoJoinLink: "yes" } }).djSystem.autoJoinLink).toBe(false);
     expect(sanitisePreferences({ djSystem: { autoJoinLink: true } }).djSystem.autoJoinLink).toBe(true);
   });
-  it("leaves automatic analysis off unless it is explicitly enabled", () => {
-    expect(DEFAULT_PREFERENCES.analysis.auto).toBe(false);
-    expect(sanitisePreferences({ analysis: {} }).analysis.auto).toBe(false);
-    expect(sanitisePreferences({ analysis: { auto: "yes" } }).analysis.auto).toBe(false);
-    expect(sanitisePreferences({ analysis: { auto: true } }).analysis.auto).toBe(true);
+  it("enables import scanning once without opting older libraries into launch scans", () => {
+    expect(DEFAULT_PREFERENCES.analysis).toMatchObject({ autoOnImport: true, offerAtLaunch: false });
+    expect(sanitisePreferences({ analysis: { auto: false } }).analysis)
+      .toMatchObject({ autoOnImport: true, offerAtLaunch: false });
+    expect(sanitisePreferences({ analysis: { auto: true } }).analysis)
+      .toMatchObject({ autoOnImport: true, offerAtLaunch: true });
+    const disabled = sanitisePreferences({ analysis: { autoOnImport: false } });
+    expect(sanitisePreferences(disabled).analysis.autoOnImport).toBe(false);
   });
 
   it("leaves the first-beat memory cue off unless it is explicitly enabled", () => {
@@ -142,7 +145,7 @@ describe("sanitisePreferences", () => {
         overviewWaveform: "full",
         explorer: "yes",
       },
-      analysis: { auto: false },
+      analysis: { autoOnImport: false },
       djSystem: { waveformColor: "rgb", subColumn: 5.5, categories: [{ id: 1 }], linkInterface: "" },
       advanced: {
         relocateFolders: ["/a", "", 3, "/b"],
@@ -159,7 +162,7 @@ describe("sanitisePreferences", () => {
     expect(out.view.keySort).toBe("alphabetical");
     expect(out.view.overviewWaveform).toBe("full");
     expect(out.view.explorer).toBe(true);
-    expect(out.analysis.auto).toBe(false);
+    expect(out.analysis.autoOnImport).toBe(false);
     expect(out.djSystem.waveformColor).toBe("rgb");
     expect(out.djSystem.subColumn).toBeNull();
     // A row that is not a row means the reference rows, not a broken list.

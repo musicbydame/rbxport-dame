@@ -202,7 +202,9 @@ export interface AnalysisPreferences {
   mode: AnalysisMode;
   concurrentTracks: number;
   /** Auto Analysis: analyse a track when it is added to the library. */
-  auto: boolean;
+  autoOnImport: boolean;
+  /** Retain the launch prompt for libraries that already opted into it. */
+  offerAtLaunch: boolean;
   /** Add a memory cue on the first beat; also the Analysis Setting default. */
   firstBeatCue: boolean;
   /** The tempo range automatic analysis searches; also the Analysis Setting default. */
@@ -411,7 +413,8 @@ export const DEFAULT_PREFERENCES: Preferences = {
   analysis: {
     mode: "rbxport",
     concurrentTracks: SLOTS,
-    auto: false,
+    autoOnImport: true,
+    offerAtLaunch: false,
     firstBeatCue: false,
     bpmRange: "70-180",
     writeKeyTag: false,
@@ -545,7 +548,7 @@ export function sanitisePreferences(value: unknown): Preferences {
   );
   const view = part<ViewPreferences>(raw.view);
   const audio = part<AudioPreferences>(raw.audio);
-  const analysis = part<AnalysisPreferences>(raw.analysis);
+  const analysis = part<AnalysisPreferences & { auto?: boolean }>(raw.analysis);
   const dj = part<DjSystemPreferences>(raw.djSystem);
   const advanced = part<AdvancedPreferences>(raw.advanced);
   const keyboard = part<KeyboardPreferences>(raw.keyboard);
@@ -598,7 +601,10 @@ export function sanitisePreferences(value: unknown): Preferences {
     analysis: {
       mode: oneOf(analysis.mode, ["rekordbox", "rbxport"], d.analysis.mode),
       concurrentTracks: oneOfNumber(analysis.concurrentTracks, ANALYSIS_SLOTS, SLOTS),
-      auto: bool(analysis.auto, d.analysis.auto),
+      // Older builds stored auto=false even for an untouched switch. Start
+      // import analysis on once, then respect the new switch independently.
+      autoOnImport: bool(analysis.autoOnImport, d.analysis.autoOnImport),
+      offerAtLaunch: bool(analysis.offerAtLaunch, analysis.auto === true),
       firstBeatCue: bool(analysis.firstBeatCue, d.analysis.firstBeatCue),
       bpmRange: oneOf(analysis.bpmRange, BPM_RANGES, d.analysis.bpmRange),
       writeKeyTag: bool(analysis.writeKeyTag, d.analysis.writeKeyTag),

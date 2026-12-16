@@ -1585,9 +1585,9 @@ test("Analysis settings save stage order and provide a separate Key Analysis tab
 
   const section = dialog.getByRole("region", { name: "Track Analysis" });
   const automatic = section.getByRole("switch", { name: "Automatic analysis" });
-  await expect(automatic).not.toBeChecked();
-  await automatic.click();
   await expect(automatic).toBeChecked();
+  await automatic.click();
+  await expect(automatic).not.toBeChecked();
 
   const analysisTabs = dialog.getByRole("tablist").filter({
     has: page.getByRole("tab", { name: "Track Analysis", exact: true }),

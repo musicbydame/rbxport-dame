@@ -43,7 +43,7 @@ beforeEach(() => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
-  localStorage.setItem("rbl.preferences", JSON.stringify({ advanced: { protectLibrary: false }, analysis: { auto: false } }));
+  localStorage.setItem("rbl.preferences", JSON.stringify({ advanced: { protectLibrary: false }, analysis: { autoOnImport: false } }));
   window.history.replaceState(null, "", "/?dropFixture=1");
   held.paths.mockReset().mockResolvedValue(["/tmp/generated-ready.mp3"]);
   held.mainDrop = held.subDrop = undefined;

@@ -34,6 +34,15 @@ for (const side of ["main", "sub"] as const) {
       }, name);
       expect(result).toHaveLength(1);
       expect(result[0]!.title).toBe(name);
+      // No deck or Auto Cues panel has been opened. Only the import can
+      // have populated the suggestion cache, and the pads must stay empty.
+      await expect.poll(() => page.evaluate(async () => {
+        const moduleUrl = "/src/ipc/client.ts";
+        const { getBackend } = await import(moduleUrl) as typeof import("../src/ipc/client");
+        const backend = await getBackend();
+        const cues = await backend.listAutoCues!();
+        return cues.items.map(item => [item.trackId, item.existingHotCues, item.cues.length > 0]);
+      })).toEqual([[result[0]!.id, 0, true]]);
       await browser.getByRole("searchbox", { name: "Search within this track list" }).fill(name);
       await expect(browser.getByRole("row").filter({ has: page.getByRole("gridcell") })).toHaveCount(1);
       await expect(browser.locator('[data-col="title"]')).toContainText([name]);

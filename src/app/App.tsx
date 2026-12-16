@@ -693,6 +693,9 @@ function AppBody() {
     analysisPrefs,
     analysisHeld,
   );
+  const analyseImported = useEventCallback((tracks: ImportReport["tracks"]) => {
+    if (analysisPrefs.autoOnImport && tracks.length > 0) analysis.addImported(tracks, skipExistingHotCues);
+  });
   const [movingNode, setMovingNode] = useState<TreeNode | null>(null);
   useEffect(() => {
     if (!movingNode) return;
@@ -1225,7 +1228,7 @@ function AppBody() {
           // imported on the way in, as rekordbox's Add To Playlist does with
           // them [OBS 7, Winrig 2026-10-08].
           const { ids: trackIds, report: imported } = await importLoose(orderedIds ? await orderedIds : ids, (paths) => backend.importPaths(paths));
-          if (imported && analysisPrefs.auto && imported.tracks.length > 0) analysis.add(imported.tracks);
+          if (imported) analyseImported(imported.tracks);
           const tail = skippedTail(imported?.skipped ?? []);
           noteSkips(imported?.skipped ?? []);
           if (trackIds.length === 0) {
@@ -1262,7 +1265,7 @@ function AppBody() {
         },
       });
     },
-    [tree, report, refuse, analysisPrefs.auto, analysis, jobs, t, resolveDuplicates, noteSkips],
+    [tree, report, refuse, analyseImported, jobs, t, resolveDuplicates, noteSkips],
   );
 
   const addDraggedTo = useCallback(
@@ -1319,7 +1322,7 @@ function AppBody() {
           stoppable: paths.length > 1,
           run: async ({ signal, update }) => {
             const { dropFolders } = await import("@/lib/folderDrop");
-            await dropFolders(playlistId, paths, t, report, refuse, setTree, analysisPrefs.auto ? analysis.add : undefined,
+            await dropFolders(playlistId, paths, t, report, refuse, setTree, analyseImported,
               { mode: advancedPrefs.folderDropClash, ask: askFolderClash }, signal, (done) => update({ done }));
           },
         });
@@ -1393,12 +1396,12 @@ function AppBody() {
           } finally {
             // Preserve the duplicate-choice timing, including failures after
             // a committed import or an earlier successful import slice.
-            if (refreshed && analysisPrefs.auto && fresh.length > 0) analysis.add(fresh);
+            if (refreshed) analyseImported(fresh);
           }
         },
       });
     },
-    [tree, report, refuse, advancedPrefs.protectLibrary, analysisPrefs.auto, analysis, jobs, t, resolveDuplicates,
+    [tree, report, refuse, advancedPrefs.protectLibrary, analyseImported, jobs, t, resolveDuplicates,
       advancedPrefs.folderDropClash, askFolderClash, noteSkips, requireImportReady],
   );
 
@@ -1407,6 +1410,25 @@ function AppBody() {
     if (path === null || readOnly) return;
     importDroppedPathsTo("playlists", [path]);
   }, [readOnly, importDroppedPathsTo]);
+
+  // Collection drops and Explorer imports both commit in slices. If a later
+  // slice fails, queue the tracks that made it into the refreshed index.
+  const importCollectionFiles = useEventCallback(async (
+    backend: Backend, files: string[], signal: AbortSignal, progress: (done: number) => void,
+  ) => {
+    let fresh: ImportReport["tracks"] = [];
+    try {
+      return await importInSlices(files, slice => backend.importPathsSlice(slice), signal, (reached, sofar) => {
+        fresh = sofar.tracks;
+        progress(reached);
+      });
+    } finally {
+      if (fresh.length > 0) {
+        await backend.reloadLibrary();
+        analyseImported(fresh);
+      }
+    }
+  });
 
   const importDroppedPathsToCollection = useCallback((paths: string[]) => {
     if (!requireImportReady()) return;
@@ -1425,23 +1447,13 @@ function AppBody() {
           return;
         }
         update({ total: files.length });
-        let landed = 0;
-        let imported;
-        try {
-          imported = await importInSlices(files, (slice) => backend.importPathsSlice(slice), signal, (reached, sofar) => {
-            landed = sofar.imported;
-            update({ done: reached });
-          });
-        } finally {
-          if (landed > 0) await backend.reloadLibrary();
-        }
-        if (analysisPrefs.auto && imported.tracks.length > 0) analysis.add(imported.tracks);
+        const imported = await importCollectionFiles(backend, files, signal, done => update({ done }));
         const already = imported.existing > 0 ? `; ${imported.existing} already in the library` : "";
         noteSkips(imported.skipped);
         report(`Imported ${imported.imported} of ${files.length} files${skippedTail(imported.skipped)}${already}.`);
       },
     });
-  }, [readOnly, advancedPrefs.protectLibrary, refuse, jobs, t, analysisPrefs.auto, analysis, report, noteSkips, requireImportReady]);
+  }, [readOnly, advancedPrefs.protectLibrary, refuse, jobs, t, importCollectionFiles, report, noteSkips, requireImportReady]);
 
   const importDroppedPaths = useCallback((target: string, paths: string[]) => {
     if (target === "all") importDroppedPathsToCollection(paths);
@@ -1519,16 +1531,8 @@ function AppBody() {
     const current = row && edits ? { ...row, ...edits } : row;
     set(current);
     if (current) setLoadIntents(intents => ({ ...intents, [deck]: intents[deck] + 1 }));
-    // A track loaded without analysis is analysed now, ahead of anything
-    // waiting, and its waveform drawn on the deck from left to right as the
-    // file decodes. [UNKNOWN] whether rekordbox analyses a track on load;
-    // this is the behaviour the maintainer asked for. Only the library's own
-    // tracks (numeric ids): a stick's or a folder's file has no row for the
-    // analysis to be written to, and nothing is written to a read-only or
-    // protected library.
-    if (current && !(current.analysed > 0) && !readOnly && /^\d+$/.test(current.id)) {
-      analysis.draw({ id: current.id, title: current.title });
-    }
+    // Draw a pending import sooner without queuing a new scan on playback.
+    if (current && !current.analysed) analysis.watch(current.id);
     return true;
   });
   const deckLoaders = useMemo(() => ({
@@ -2150,19 +2154,7 @@ function AppBody() {
         total: paths.length,
         run: async ({ signal, update }) => {
           const backend = await getBackend();
-          let landed = 0;
-          let imported;
-          try {
-            imported = await importInSlices(paths, (slice) => backend.importPathsSlice(slice), signal, (reached, sofar) => {
-              landed = sofar.imported;
-              update({ done: reached });
-            });
-          } finally {
-            // One re-read for the whole import, and one after a failed slice
-            // too, so the slices that landed are shown.
-            if (landed > 0) await backend.reloadLibrary();
-          }
-          if (analysisPrefs.auto && imported.tracks.length > 0) analysis.add(imported.tracks);
+          const imported = await importCollectionFiles(backend, paths, signal, done => update({ done }));
           const values = {
             imported: imported.imported, total: imported.imported + imported.skipped.length,
             existing: imported.existing, count: paths.length,
@@ -2176,7 +2168,7 @@ function AppBody() {
         },
       });
     },
-    [afterWrite, analysisPrefs.auto, analysis, jobs, t, noteSkips],
+    [afterWrite, importCollectionFiles, jobs, t, noteSkips],
   );
 
   // Analysis Lock: the GRID panel's lock, set from the list on every
@@ -2411,12 +2403,12 @@ function AppBody() {
     if (autoAnalysisAsked.current || !sessionReady || summary === null) return;
     autoAnalysisAsked.current = true;
     void getBackend()
-      .then(backend => autoAnalysisOffer(backend, { auto: analysisPrefs.auto, readOnly }))
+      .then(backend => autoAnalysisOffer(backend, { auto: analysisPrefs.autoOnImport && analysisPrefs.offerAtLaunch, readOnly }))
       .then(setAutoAnalysis)
       .catch(() => {
         // No prompt is the quiet outcome; analysis is still there on demand.
       });
-  }, [sessionReady, summary, analysisPrefs.auto, readOnly]);
+  }, [sessionReady, summary, analysisPrefs.autoOnImport, analysisPrefs.offerAtLaunch, readOnly]);
   const startAutoAnalysis = useEventCallback(async (offer: UnanalysedTracks, settings: AnalysisChoice) => {
     setAutoAnalysis(null);
     if (readOnly) {
@@ -2454,12 +2446,12 @@ function AppBody() {
         setTree(await backend.playlistTree());
         // Auto Analysis in Preferences: what just landed goes straight into
         // the queue, as rekordbox does unless told not to.
-        if (analysisPrefs.auto && imported.tracks.length > 0) analysis.add(imported.tracks);
+        analyseImported(imported.tracks);
       } catch (e) {
         refuse(e instanceof Error ? e.message : "Those files could not be imported.");
       }
     },
-    [report, refuse, analysisPrefs.auto, analysis, noteSkips],
+    [report, refuse, analyseImported, noteSkips],
   );
 
   const importFromMenu = useCallback(
@@ -2478,9 +2470,9 @@ function AppBody() {
     const { importCollection } = await import("@/lib/xmlImport");
     await importCollection(source, t, setNote, async (backend, imported) => {
       setTree(await backend.playlistTree());
-      if (analysisPrefs.auto && imported.tracks.length > 0) analysis.add(imported.tracks);
+      analyseImported(imported.tracks);
     });
-  }, [t, analysisPrefs.auto, analysis]);
+  }, [t, analyseImported]);
 
   const exportXmlFromMenu = useCallback(async () => {
     report("Choosing where to write the XML…");
@@ -3354,9 +3346,8 @@ function AppBody() {
     };
   }, []);
 
-  // The first library-wide scan waits for the panel: reading every track's ANLZ
-  // files at launch competed with library load and waveform drawing. A deck
-  // still computes its own track's cues on load.
+  // Wait for the panel before decoding eligible library tracks. Imports and
+  // explicit deck previews may already have cached some suggestions.
   const openAutoCues = useCallback(() => {
     setAutoCuesOpen(true);
     if (summary === null || autoCueScanStarted.current) return;

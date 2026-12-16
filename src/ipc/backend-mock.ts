@@ -3250,7 +3250,7 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       { id: "waveform", label: "Waveform", description: "", requires: ["core.audio"], produces: ["core.waveform"], defaultEnabled: true, requiresFullTrack: false, revision: "1" },
     ]),
     analyseTrack: (trackId, _mode, settings, _keyTag, drawing, keyDisplay) => {
-      const index = Number.parseInt(trackId, 10) - 100000;
+      const index = indexOfId.get(trackId) ?? -1;
       const row = all[index];
       if (!row) return Promise.reject(new Error("That track is not in the library."));
       if (gridOf(trackId)?.locked) return Promise.reject(new Error("This track's analysis is locked. Unlock it to analyze."));
@@ -3281,6 +3281,9 @@ export function createMockBackend(options: MockOptions = {}): Backend {
           () => {
             drawn.delete(trackId);
             if (settings?.bpmGrid !== false) {
+              if (settings?.autoCues === "all" || (settings?.autoCues === "missing" && !existingAutoHotCues(trackId))) {
+                autoCueStore.set(trackId, mockArrangementCues(row.durationSec * 1000));
+              }
               row.analysed = 1;
               row.bpmX100 ||= 12_800;
             }
@@ -3330,6 +3333,7 @@ export function createMockBackend(options: MockOptions = {}): Backend {
         const fileName = path.split(/[\\/]/).pop() ?? path;
         const template = makeRows(1)[0]!;
         const row = { ...template, id: `drop-${all.length}`, title: fileName.replace(/\.[^.]+$/, ""),
+          analysed: 0, bpmX100: 0, key: "", memoryCues: [], hotCues: [],
           fileName, trackNo: all.length + 1, extra: { ...template.extra, location: path } };
         indexOfId.set(row.id, all.length);
         all.push(row);

@@ -37,11 +37,9 @@ export interface Analysis {
   /** The running tracks' share of a track each, for a progress bar that moves before one finishes. */
   partial: number;
   add: (items: readonly QueueItem[], settings?: QueueItem["analysis"]) => void;
-  /**
-   * Analyses a track a deck has just loaded, ahead of anything waiting, with
-   * its waveform drawn as the file decodes.
-   */
-  draw: (item: QueueItem) => void;
+  addImported: (items: readonly QueueItem[], skipExistingHotCues: boolean) => void;
+  /** A deck may watch already queued work, never start an analysis on load. */
+  watch: (id: string) => void;
   cancel: () => void;
   clear: () => void;
 }
@@ -146,9 +144,12 @@ export function useAnalysis(
     const chosen = settings ?? preferred();
     setState((s) => enqueue(reset(s), items.map(item => ({ ...item, analysis: { ...chosen } }))));
   }, [preferred]);
-  const draw = useCallback((item: QueueItem) => {
-    setState((s) => prioritise(reset(s), { ...item, analysis: preferred() }));
-  }, [preferred]);
+  const addImported = useCallback((items: readonly QueueItem[], skipExistingHotCues: boolean) => {
+    add(items, { ...preferred(), autoCues: skipExistingHotCues ? "missing" : "all" });
+  }, [add, preferred]);
+  const watch = useCallback((id: string) => {
+    setState((s) => prioritise(s, id));
+  }, []);
   const cancel = useCallback(() => setState(cancelQueue), []);
   const clear = useCallback(() => setState(reset), []);
 
@@ -158,7 +159,7 @@ export function useAnalysis(
   // tempo/key pass the rest in one step; report the DSP stages too if that wait feels long.
   const partial = state.running.reduce((sum, track) => sum + (decoded.get(track.id) ?? 0) / 2, 0);
   return useMemo(
-    () => ({ state, running, waiting, total: total(state), partial, add, draw, cancel, clear }),
-    [state, running, waiting, partial, add, draw, cancel, clear],
+    () => ({ state, running, waiting, total: total(state), partial, add, addImported, watch, cancel, clear }),
+    [state, running, waiting, partial, add, addImported, watch, cancel, clear],
   );
 }

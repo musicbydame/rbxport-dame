@@ -765,13 +765,17 @@ fn compute_auto_cues_from_anlz(
         beats.last().map_or(0, |b| b.time_ms.saturating_add(2_000))
     };
 
-    let detected = rbl_analysis::arrangement::detect_arrangement_cues(
-        &frames,
-        &beats,
-        effective_duration_ms,
-        bpm_x100,
-    );
+    arrangement_cues(&frames, &beats, effective_duration_ms, bpm_x100)
+}
 
+/// Both import and explicit scans use the same detector and pad assignment.
+pub(crate) fn arrangement_cues(
+    frames: &[rbl_analysis::arrangement::BandFrame],
+    beats: &[rbl_analysis::arrangement::ArrangementBeat],
+    duration_ms: u32,
+    bpm_x100: u32,
+) -> Vec<AutoCueDto> {
+    let detected = rbl_analysis::arrangement::detect_arrangement_cues(frames, beats, duration_ms, bpm_x100);
     detected
         .into_iter()
         .zip(HOT_PAD_LETTERS)

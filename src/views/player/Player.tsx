@@ -1970,29 +1970,21 @@ export const Player = memo(function Player({
 
   // A beat's length, for phrases whose time the grid did not resolve.
   const beatMs = bpmX100 > 0 ? 6_000_000 / bpmX100 : 0;
-  const [scannedAutoCues, setScannedAutoCues] = useState<AutoCue[]>([]);
-  const [previewAutoCues, setPreviewAutoCues] = useState(false);
-
-  // Fetch the 8 arrangement-detected cues for the loaded track. Keyed on the id:
-  // the row object is replaced on every rating or cue edit.
+  // A cache miss decodes the whole song. Only an explicit preview may
+  // request it, and a late answer must never land on the next track.
   const trackId = track?.id ?? null;
+  const [previewId, setPreviewId] = useState<string | null>(null);
+  const [scannedAutoCues, setScannedAutoCues] = useState<AutoCue[] | null>(null);
+  useEffect(() => { setPreviewId(null); }, [trackId]);
   useEffect(() => {
-    setPreviewAutoCues(false);
-    // Drop the last track's cues now, or "Add as hot cues" could write them onto this one.
-    setScannedAutoCues([]);
-    if (!trackId) return;
+    setScannedAutoCues(null);
+    if (!previewId || previewId !== trackId) return;
     let live = true;
-    void (async () => {
-      try {
-        const backend = await getBackend();
-        const found = await backend.getTrackAutoCues?.(trackId);
-        if (live && found) setScannedAutoCues(found);
-      } catch {
-        // No cues: the phrase fallback below stands in.
-      }
-    })();
+    void getBackend().then(backend => backend.getTrackAutoCues?.(previewId))
+      .then(found => { if (live) setScannedAutoCues(found ?? []); })
+      .catch(() => { if (live) setScannedAutoCues([]); });
     return () => { live = false; };
-  }, [trackId]);
+  }, [previewId, trackId]);
 
   // Open straight into preview mode when requested from the All-Tracks scanner,
   // once, and only for the track that was asked for.
@@ -2001,10 +1993,11 @@ export const Player = memo(function Player({
     if (!autoPreviewIntent || autoPreviewIntent.trackId !== trackId) return;
     if (consumedPreviewIntent.current === autoPreviewIntent.n) return;
     consumedPreviewIntent.current = autoPreviewIntent.n;
-    setPreviewAutoCues(true);
+    setPreviewId(trackId);
   }, [autoPreviewIntent, trackId]);
 
   const autoHotCues = useMemo<AutoCue[]>(() => {
+    if (!scannedAutoCues) return [];
     if (scannedAutoCues.length > 0) return scannedAutoCues;
     // Fallback for test harnesses without `getTrackAutoCues`: use phrases.
     return phraseHotCues(phrases, total * 1000, beatMs).map((c, idx) => ({
@@ -2015,6 +2008,16 @@ export const Player = memo(function Player({
       colour: "#28E214",
     }));
   }, [scannedAutoCues, phrases, total, beatMs]);
+
+  const requested = previewId !== null && previewId === trackId;
+  const loadingAutoCues = requested && scannedAutoCues === null;
+  const previewAutoCues = requested && autoHotCues.length > 0;
+  useEffect(() => {
+    if (requested && !loadingAutoCues && !previewAutoCues) {
+      setPreviewId(null);
+      onError?.("No arrangement cues available for this track.");
+    }
+  }, [requested, loadingAutoCues, previewAutoCues, onError]);
 
   // When previewing auto cues, show the 8 arrangement cues on both waveforms
   // in place of pads A-H while keeping existing memory cues visible.
@@ -2376,9 +2379,9 @@ export const Player = memo(function Player({
         onLoadSelected={onLoadSelected}
         drawn={hasWaveform}
         previewingAutoCues={previewAutoCues}
-        hasAutoCues={autoHotCues.length > 0}
+        loadingAutoCues={loadingAutoCues}
         canApplyAutoCues={hot.canEdit}
-        onTogglePreviewAutoCues={() => setPreviewAutoCues((v) => !v)}
+        onTogglePreviewAutoCues={() => setPreviewId(previewAutoCues ? null : trackId)}
         onApplyAutoCues={() => {
           if (!track || autoHotCues.length === 0) return;
           void writeCue(async (edits) => {
@@ -2390,7 +2393,7 @@ export const Player = memo(function Player({
                 colorIndex: c.colorIndex,
               })),
             );
-            setPreviewAutoCues(false);
+            setPreviewId(null);
           });
         }}
       />
@@ -3209,7 +3212,7 @@ export const Player = memo(function Player({
                       colorIndex: c.colorIndex,
                     })),
                   );
-                  setPreviewAutoCues(false);
+                  setPreviewId(null);
                   setPanel("hotCue");
                 })}
               >
@@ -3219,7 +3222,7 @@ export const Player = memo(function Player({
                 type="button"
                 className={styles.sideTab}
                 style={{ flex: "0 0 auto", padding: "5px 8px" }}
-                onClick={() => setPreviewAutoCues(false)}
+                onClick={() => setPreviewId(null)}
               >
                 CANCEL
               </button>
@@ -3419,15 +3422,11 @@ export const Player = memo(function Player({
               type="button"
               className={styles.sideTab}
               data-testid="preview-auto-cues-button"
-              title={tip(
-                autoHotCues.length === 0
-                  ? "No arrangement cues available for this track"
-                  : "Preview 8 arrangement cue points on the waveform before applying as hot cues",
-              )}
-              disabled={autoHotCues.length === 0}
-              onClick={() => setPreviewAutoCues(true)}
+              title={tip("Preview arrangement cues on the waveform before applying as hot cues")}
+              disabled={loadingAutoCues}
+              onClick={() => setPreviewId(trackId)}
             >
-              PREVIEW AUTO CUES
+              {loadingAutoCues ? "LOADING CUES…" : "PREVIEW AUTO CUES"}
             </button>
           </div>
         ) : null}

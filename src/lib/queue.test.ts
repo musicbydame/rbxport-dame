@@ -47,11 +47,10 @@ describe("enqueue", () => {
 });
 
 describe("prioritise", () => {
-  const loaded: QueueItem = { id: "d", title: "Track d" };
-
-  it("puts a deck's track ahead of a batch, to be drawn", () => {
-    const q = prioritise(enqueue(emptyQueue, items("a", "b")), loaded);
-    expect(q.pending.map((i) => [i.id, i.drawing ?? false])).toEqual([["d", true], ["a", false], ["b", false]]);
+  it("never starts a scan on load, even with another batch pending", () => {
+    const batch = enqueue(emptyQueue, items("a", "b"));
+    expect(prioritise(emptyQueue, "d")).toBe(emptyQueue);
+    expect(prioritise(batch, "d")).toBe(batch);
   });
 
   it("moves a waiting track up and keeps the settings it was queued with", () => {
@@ -59,19 +58,19 @@ describe("prioritise", () => {
       { id: "a", title: "A" },
       { id: "d", title: "D", analysis: { mode: "rekordbox", bpmGrid: true, key: false, highPrecision: true, minBpm: 70, maxBpm: 180, firstBeatCue: false } },
     ]);
-    const q = prioritise(queued, loaded);
+    const q = prioritise(queued, "d");
     expect(q.pending.map((i) => i.id)).toEqual(["d", "a"]);
     expect(q.pending[0]).toMatchObject({ drawing: true, analysis: { mode: "rekordbox", key: false } });
   });
 
   it("leaves a track already being analysed to finish", () => {
     const q = start(enqueue(emptyQueue, items("d", "a")), 1);
-    expect(prioritise(q, loaded)).toBe(q);
+    expect(prioritise(q, "d")).toBe(q);
   });
 
   it("starts next, before the batch, when a slot frees", () => {
-    let q = start(enqueue(emptyQueue, items("a", "b", "c")), 1);
-    q = prioritise(q, loaded);
+    let q = start(enqueue(emptyQueue, items("a", "b", "c", "d")), 1);
+    q = prioritise(q, "d");
     q = start(succeed(q, "a"), 1);
     expect(running(q)).toEqual(["d"]);
   });

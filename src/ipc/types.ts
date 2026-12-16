@@ -1818,6 +1818,8 @@ export interface AnalysisStageDescriptor {
 }
 
 export interface AnalysisSettings {
+  /** Import-only suggestions. Never writes hot cues. */
+  autoCues?: "missing" | "all";
   bpmGrid: boolean;
   key: boolean;
   highPrecision: boolean;

@@ -2,6 +2,15 @@
 
 [Documentation](../README.md) · [Analysis internals](../../crates/rbl-analysis/README.md)
 
+New tracks are analysed on import by default. To turn this off, open
+**Preferences > Analysis > Track Analysis** and disable **Automatic analysis**.
+Loading a track for playback starts no new scan.
+
+Import also prepares hot cue suggestions for preview. They stay in memory
+for the session until you choose to apply them. With **Skip tracks with
+existing hot cues** checked, import and library scans skip cue detection
+for tracks with a hot cue on pads A–H. Memory cues alone do not block it.
+
 Use **Analyze Track** from a track or player menu, or the analyse-selection
 shortcut. **Analysis Setting** opens before any work is queued and captures
 the selected track IDs. OK queues that batch; Cancel or Escape starts no work.

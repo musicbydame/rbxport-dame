@@ -38,7 +38,7 @@ export function AnalysisPane({ tab }: { tab: AnalysisTab }) {
     );
   }
   if (tab === "advanced") return <AnalysisOrder />;
-  const auto = preferences.analysis.auto;
+  const auto = preferences.analysis.autoOnImport;
   return (
     <Section title={t("Track Analysis")}>
       <p className={styles.analysisIntro}>Choose how tracks are analysed and how much processing power to use.</p>
@@ -63,8 +63,8 @@ export function AnalysisPane({ tab }: { tab: AnalysisTab }) {
         <p>Lower this if analysis affects playback. More tracks at once uses more processing power.</p>
       </div>
       <div className={styles.analysisSwitch}>
-        <Toggle label="Automatic analysis" checked={auto} onChange={(enabled) => update("analysis", { auto: enabled })} />
-        <p>Analyse tracks as soon as they are imported into the collection.</p>
+        <Toggle label="Automatic analysis" checked={auto} onChange={(enabled) => update("analysis", { autoOnImport: enabled })} />
+        <p>Analyse new tracks on import and suggest hot cues. Preview and apply cues separately.</p>
       </div>
       <div className={styles.analysisSwitch}>
         <Toggle label="Add memory cue at first beat" checked={preferences.analysis.firstBeatCue}

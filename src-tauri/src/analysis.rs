@@ -14,6 +14,7 @@
 
 use std::sync::Arc;
 
+use rbl_analysis::arrangement::{ArrangementBeat, AudioBands};
 use tauri::State;
 
 use crate::commands::{blocking, write_error};
@@ -55,12 +56,21 @@ pub(crate) struct Drawing<'a> {
     pub length_secs: Option<f64>,
 }
 
+/// Import can suggest cues, but only an explicit Apply writes them.
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AutoCues {
+    Missing,
+    All,
+}
+
 /// Per-batch choices from the Analysis Setting dialog. Missing settings
 /// preserve the defaults used by imports and older callers.
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 #[allow(clippy::struct_excessive_bools, reason = "the dialog's independent checkboxes, sent together")]
 pub struct AnalysisSettings {
+    pub auto_cues: Option<AutoCues>,
     pub bpm_grid: bool,
     pub key: bool,
     pub high_precision: bool,
@@ -77,7 +87,7 @@ pub struct AnalysisSettings {
 
 impl Default for AnalysisSettings {
     fn default() -> Self {
-        Self { bpm_grid: true, key: true, high_precision: true, min_bpm: 70.0, max_bpm: 180.0, first_beat_cue: false, stage_order: None, extension_stages: Vec::new(), stage_settings: std::collections::BTreeMap::new() }
+        Self { auto_cues: None, bpm_grid: true, key: true, high_precision: true, min_bpm: 70.0, max_bpm: 180.0, first_beat_cue: false, stage_order: None, extension_stages: Vec::new(), stage_settings: std::collections::BTreeMap::new() }
     }
 }
 
@@ -265,6 +275,11 @@ fn analyse_and_save_notated(
     let Some(row) = library.row_of(track_id) else {
         return Err(AppError::new(ErrorKind::NotFound, "That track is not in the library."));
     };
+    let scan_cues = settings.bpm_grid && match settings.auto_cues {
+        Some(AutoCues::Missing) => crate::cues::existing_auto_hot_cues(library.cues().of(row)) == 0,
+        Some(AutoCues::All) => true,
+        None => false,
+    };
     let row = row as usize;
     ensure_analysis_unlocked(state, editor, track_id)?;
     let path = library.folder_path.get(row);
@@ -285,14 +300,20 @@ fn analyse_and_save_notated(
         let audio = rbl_audio::decode_mono(std::path::Path::new(path), Some(DECODE_CAP_SECS)).map_err(|e| decode_error(&e))?;
         return analyse_key_only(state, library, row, track_id, &audio, editor, started, notation);
     }
-    let captured=std::cell::RefCell::new(None);
-    let (analysis,waves,duration_secs)=if ordered {
-        analyse_file_with(std::path::Path::new(path),DECODE_CAP_SECS,drawing,&|samples,rate,complete| {
-            let result=crate::analysis_pipeline::execute(&registry,&plan,samples,rate,complete)?;
-            let analysis=result.analysis.clone();*captured.borrow_mut()=Some(result);Ok(analysis)
-        })?
-    } else {analyse_file(std::path::Path::new(path),&options,DECODE_CAP_SECS,drawing)?};
-    let (analysis_artifacts,completed_stages)=captured.into_inner().map_or_else(||(std::collections::BTreeMap::new(),Vec::new()),|r|(r.artifacts,r.order));
+    let mut captured = None;
+    let DecodedFile { analysis, waves, duration_secs, bands } = analyse_file_with(
+        std::path::Path::new(path), DECODE_CAP_SECS, drawing, scan_cues,
+        |samples, rate, complete| {
+            if !ordered {
+                return Ok(rbl_analysis::analyse_with(samples, rate, options));
+            }
+            let result = crate::analysis_pipeline::execute(&registry, &plan, samples, rate, complete)?;
+            let analysis = result.analysis.clone();
+            captured = Some(result);
+            Ok(analysis)
+        },
+    )?;
+    let (analysis_artifacts,completed_stages)=captured.map_or_else(||(std::collections::BTreeMap::new(),Vec::new()),|r|(r.artifacts,r.order));
     if !settings.bpm_grid {
         let mut result=if settings.key {
             save_key_only(state,library,row,track_id,analysis.key.as_ref(),analysis.peak,editor,started,notation)?
@@ -301,6 +322,20 @@ fn analyse_and_save_notated(
         };
         result.analysis_artifacts=analysis_artifacts;result.completed_stages=completed_stages;return Ok(result);
     }
+
+    // Clamp before narrowing so the conversion cannot truncate.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "clamped into 0..=u32::MAX on the line above")]
+    let to_u32 = |v: f64| v.round().clamp(0.0, f64::from(u32::MAX)) as u32;
+    let bpm_x100 = to_u32(analysis.tempo.bpm * 100.0);
+    // Finish DSP before taking the library write locks. Use the new grid
+    // directly, since the library index still describes the pre-import row.
+    let suggestions = bands.map(|bands| {
+        let (frames, duration_ms) = bands.finish();
+        let beats: Vec<_> = analysis.tempo.beats.iter()
+            .map(|beat| ArrangementBeat { beat_number: beat.beat_number, time_ms: beat.time_ms })
+            .collect();
+        crate::cues::arrangement_cues(&frames, &beats, duration_ms, bpm_x100)
+    });
 
     let _edit_guard = state.edit_gate.lock();
     ensure_analysis_unlocked(state, editor, track_id)?;
@@ -340,10 +375,6 @@ fn analyse_and_save_notated(
         &waves,
         rbl_anlz::Existing { dat: existing[0].as_ref(), ext: existing[1].as_ref(), two_ex: existing[2].as_ref() },
     );
-    // Clamp before narrowing so the conversion cannot truncate.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "clamped into 0..=u32::MAX on the line above")]
-    let to_u32 = |v: f64| v.round().clamp(0.0, f64::from(u32::MAX)) as u32;
-    let bpm_x100 = to_u32(analysis.tempo.bpm * 100.0);
     let found_key = settings.key.then(|| analysis.key.as_ref().map(detected)).flatten();
     let detected_key = found_key.as_ref().map(|k| k.name_for(notation).to_owned());
     let key = detected_key.clone().unwrap_or_else(|| library.keys.name(library.key.get(row).copied().unwrap_or(0)).to_owned());
@@ -353,6 +384,9 @@ fn analyse_and_save_notated(
 
     save_analysis_files(state, &location, track_id, &dat, files, bpm_x100, detected_key.as_deref(), &relative, length_sec, editor)?;
     state.note_analysis(track_id, &relative, &dat);
+    if let Some(cues) = suggestions {
+        state.auto_cues.write().insert(track_id.to_owned(), cues);
+    }
     let added_first_beat_cue = match beats.first() {
         Some(first) if settings.first_beat_cue => add_first_beat_cue(state, library, track_id, first.time_ms)?,
         _ => false,
@@ -410,14 +444,28 @@ fn analyse_file(
     head_secs: f64,
     drawing: Option<&Drawing<'_>>,
 ) -> AppResult<(rbl_analysis::Analysis, rbl_anlz::RekordboxWaves, f64)> {
-    analyse_file_with(path,head_secs,drawing,&|samples,rate,_complete|Ok(rbl_analysis::analyse_with(samples,rate,*options)))
+    let file = analyse_file_with(path, head_secs, drawing, false, |samples, rate, _| {
+        Ok(rbl_analysis::analyse_with(samples, rate, *options))
+    })?;
+    Ok((file.analysis, file.waves, file.duration_secs))
+}
+
+struct DecodedFile {
+    analysis: rbl_analysis::Analysis,
+    waves: rbl_anlz::RekordboxWaves,
+    duration_secs: f64,
+    bands: Option<AudioBands>,
 }
 
 fn analyse_file_with(
-    path:&std::path::Path,head_secs:f64,drawing:Option<&Drawing<'_>>,
-    run:&impl Fn(&[f32],u32,bool)->AppResult<rbl_analysis::Analysis>,
-)->AppResult<(rbl_analysis::Analysis,rbl_anlz::RekordboxWaves,f64)> {
+    path: &std::path::Path,
+    head_secs: f64,
+    drawing: Option<&Drawing<'_>>,
+    scan_cues: bool,
+    run: impl FnOnce(&[f32], u32, bool) -> AppResult<rbl_analysis::Analysis>,
+) -> AppResult<DecodedFile> {
     let mut stream = rbl_audio::MonoStream::open(path).map_err(|e| decode_error(&e))?;
+    let mut bands = scan_cues.then(|| AudioBands::new(stream.sample_rate()));
     let mut creator = rbl_analysis::wave_creator::WaveCreator::new(stream.sample_rate());
     if let Some(frames) = stream.expected_frames() {
         creator.reserve(frames);
@@ -440,6 +488,9 @@ fn analyse_file_with(
     let mut read = 0usize;
     while let Some((chunk, frames)) = stream.next_frames() {
         creator.push(frames);
+        if let Some(bands) = &mut bands {
+            bands.push(chunk);
+        }
         read += chunk.len();
         if past_head {
             if let Some(builder) = builder.as_mut() {
@@ -485,14 +536,14 @@ fn analyse_file_with(
     let mut analysis = run(&audio.samples,rate,!past_head)?;
     let waves = rekordbox_waves(creator.finish());
     let Some(builder) = builder.filter(|_| past_head) else {
-        return Ok((analysis, waves, audio.duration_secs()));
+        return Ok(DecodedFile { analysis, waves, duration_secs: audio.duration_secs(), bands });
     };
     #[allow(clippy::cast_precision_loss, reason = "a sample count well inside f64's exact range")]
     let duration_secs = builder.samples() as f64 / f64::from(rate.max(1));
     analysis.peak = analysis.peak.max(builder.peak());
     analysis.tempo.extend_to(duration_secs);
     analysis.waveform = builder.finish();
-    Ok((analysis, waves, duration_secs))
+    Ok(DecodedFile { analysis, waves, duration_secs, bands })
 }
 
 /// The analyser's waveforms as the file author takes them: the same payloads.
@@ -900,6 +951,35 @@ mod tests {
         state.set_library(library, false, None, 0, location.clone());
         crate::backups::create(&state).unwrap();
         (state, location)
+    }
+
+    #[test]
+    fn import_caches_suggestions_without_applying_and_respects_existing_pads() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, location) = unanalysed_click_track(dir.path());
+        let library = state.library().unwrap();
+        let track = rbl_db::fixture::track_id(0);
+        let row = library.row_of(&track).unwrap();
+        let editor = crate::grid::GridEditor::at(&dir.path().join("editor"));
+        let analyse = |policy| {
+            let settings: AnalysisSettings = serde_json::from_value(serde_json::json!({ "autoCues": policy })).unwrap();
+            analyse_and_save(&state, &library, &location.share_root, &track, rbl_analysis::AnalysisPreset::Rbxport,
+                &settings, &editor, None).unwrap();
+        };
+        library.set_cues_of(row, vec![]);
+        analyse("missing");
+        let suggested = state.auto_cues.read()[&track].clone();
+        assert_eq!(suggested[0].letter, "A");
+        assert_eq!(library.cues_of(row), Vec::<rbl_index::Cue>::new());
+        state.auto_cues.write().clear();
+        library.set_cues_of(row, vec![rbl_index::Cue {
+            id: 1, position_ms: 345, out_ms: 0, kind: 1, colour: 0, memory_colour: None,
+        }]);
+        analyse("missing");
+        assert!(!state.auto_cues.read().contains_key(&track));
+        analyse("all");
+        assert_eq!(state.auto_cues.read()[&track], suggested);
+        assert_eq!(library.cues_of(row)[0].position_ms, 345);
     }
 
     /// The index is re-read only once an analysis run is over. Until then a

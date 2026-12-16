@@ -58,7 +58,7 @@ it.each([
   { refusal: true, auto: false },
 ])("preserves completed imports after playlist refusal=$refusal, auto=$auto", async ({ refusal, auto }) => {
   localStorage.setItem(PREFERENCES_KEY, JSON.stringify({
-    advanced: { protectLibrary: false, duplicateTracks: "skip" }, analysis: { auto },
+    advanced: { protectLibrary: false, duplicateTracks: "skip" }, analysis: { autoOnImport: auto },
   }));
   const backend = createMockBackend({ trackCount: 1, writable: true });
   held.backend = backend;
@@ -78,6 +78,10 @@ it.each([
     await new Promise(resolve => setTimeout(resolve, 100));
   });
   expect(imported).toHaveBeenCalledTimes(1);
+  if (auto) {
+    expect(analysed.mock.calls[0]?.[2]).toMatchObject({ bpmGrid: true, key: true, autoCues: "missing" });
+    await act(async () => { await analysed.mock.results[0]!.value; });
+  }
   // One refresh for the import, plus the existing analysis-drained refresh.
   expect(reload).toHaveBeenCalledTimes(auto ? 2 : 1);
   expect(add).toHaveBeenCalledTimes(1);
@@ -86,6 +90,9 @@ it.each([
   expect(report.tracks).toHaveLength(1);
   const view = await backend.openView({ source: { kind: "collection" }, sort: "title", descending: false, query: "fresh" });
   expect(view.len).toBe(1);
+  const suggestions = await backend.listAutoCues?.({});
+  expect(suggestions?.totalScanned).toBe(auto ? 1 : 0);
+  expect(await backend.trackCues(report.tracks[0]!.id)).toEqual([]);
   expect(analysed.mock.calls.map(call => call[0])).toEqual(auto ? [report.tracks[0]!.id] : []);
 });
 
