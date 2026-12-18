@@ -97,6 +97,7 @@ const COLOR_OUTRO: u8 = 22; // #28E214 Green
 
 /// Maximum hot cues generated (pads A–H on a CDJ).
 const TARGET_CUES: usize = 8;
+const PHRASE_HINT_BONUS: f32 = 0.30;
 
 /// Converts a `PWV6` or `PWV7` 3-band byte slice (3 bytes per column: low, mid,
 /// high, each `0..=127` or `0..=31`) into normalized [`BandFrame`]s.
@@ -367,7 +368,7 @@ pub fn detect_arrangement_cues_with_phrases(
     let mut novelty = compute_novelty(&bars);
     for p in &bar_phrases {
         if p.bar < novelty.len() {
-            novelty[p.bar] += 0.30;
+            novelty[p.bar] += PHRASE_HINT_BONUS;
         }
     }
 
@@ -562,22 +563,9 @@ pub fn detect_arrangement_cues_with_phrases(
         }
     }
 
-    // Deduplicate overlapping candidates (prefer higher priority).
     let mut selected = deduplicate_candidates(candidates);
-
-    // Trim to at most 8 by priority if we found more than 8.
-    if selected.len() > TARGET_CUES {
-        selected.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.bar.cmp(&b.bar)));
-        selected.truncate(TARGET_CUES);
-    }
-    selected.sort_by_key(|c| c.bar);
-
-    // Fill up to exactly 8 cues by subdividing the largest musical gaps at
-    // phrase boundaries with context-aware arrangement labels.
-    fill_to_eight(&mut selected, &bars, &novelty, first_bar, last_audible, first_drop, second_drop);
-
-    selected.sort_by_key(|c| c.position_ms);
-    selected.truncate(TARGET_CUES);
+    let midpoint_ms = duration_ms.div_ceil(2);
+    balance_cues(&mut selected, &bars, &novelty, midpoint_ms, last_audible, first_drop, second_drop);
 
     selected
         .into_iter()
@@ -1630,65 +1618,60 @@ fn deduplicate_candidates(mut candidates: Vec<Candidate>) -> Vec<Candidate> {
     kept
 }
 
-/// Ensures every track gets 8 well-spaced, phrase-aligned cues by subdividing
-/// the largest gaps with context-aware arrangement labels.
-fn fill_to_eight(
+/// Fill sparse halves before trimming crowded ones. Keep the original landmarks
+/// if the other half has no suitable phrase with enough space around it.
+fn balance_cues(
     selected: &mut Vec<Candidate>,
     bars: &[BarFeature],
     novelty: &[f32],
-    first_bar: usize,
+    midpoint_ms: u32,
     last_audible: usize,
     first_drop: Option<DropRegion>,
     second_drop: Option<DropRegion>,
 ) {
-    let mut guard = 0;
-    while selected.len() < TARGET_CUES && guard < 32 {
-        guard += 1;
+    let anchor = first_drop.map_or(selected[0].bar, |d| d.start_bar);
+    let target = TARGET_CUES / 2;
+    loop {
         selected.sort_by_key(|c| c.bar);
-
-        // Find the largest gap between consecutive cues (or from last cue to
-        // near the end of the track).
-        let mut best_gap: Option<(usize, usize)> = None;
-        let mut best_span = 0_usize;
-
-        for pair in selected.windows(2) {
-            let a = pair[0].bar;
-            let b = pair[1].bar;
-            let span = b.saturating_sub(a);
-            if span >= 6 && span > best_span {
-                best_span = span;
-                best_gap = Some((a, b));
-            }
-        }
-        if let Some(last) = selected.last() {
-            let tail_end = last_audible.saturating_sub(2);
-            let span = tail_end.saturating_sub(last.bar);
-            if span >= 8 && span > best_span {
-                best_gap = Some((last.bar, tail_end));
-            }
-        }
-
-        let Some((a, b)) = best_gap else { break };
-        let mid = a + (b - a) / 2;
-        let lo = (a + 3).min(mid);
-        let hi = b.saturating_sub(3).max(mid);
-        if lo > hi || hi >= bars.len() {
+        let early = selected.partition_point(|c| c.position_ms < midpoint_ms);
+        let late = selected.len() - early;
+        if early >= target && late >= target {
             break;
         }
 
-        // Prefer the highest-novelty 4-bar/8-bar boundary near the middle of the gap.
-        let phrase_anchor = first_drop.map_or(first_bar, |d| d.start_bar);
-        let pick = (lo..=hi)
-            .filter(|&bar| selected.iter().all(|c| c.bar.abs_diff(bar) >= 2 && c.position_ms != bars[bar].start_ms))
-            .max_by(|&x, &y| {
-                let dist_x = x.abs_diff(mid) as f32 / (b - a).max(1) as f32;
-                let dist_y = y.abs_diff(mid) as f32 / (b - a).max(1) as f32;
-                let sx = novelty[x] + phrase_alignment_bonus(x, phrase_anchor) - dist_x * 0.4;
-                let sy = novelty[y] + phrase_alignment_bonus(y, phrase_anchor) - dist_y * 0.4;
-                sx.partial_cmp(&sy).unwrap_or(std::cmp::Ordering::Equal)
-            });
-
-        let Some(bar) = pick else { break };
+        // Prefer the largest gap in an underfilled half. A gap can straddle
+        // halfway, so check the actual downbeat, not the gap's midpoint.
+        let mut best = None;
+        let mut best_rank = (false, 0, f32::NEG_INFINITY);
+        for (i, cue) in selected.iter().enumerate() {
+            let a = cue.bar;
+            let next = selected.get(i + 1);
+            let b = next.map_or(last_audible.saturating_sub(2), |c| c.bar);
+            let span = b.saturating_sub(a);
+            let min_span = if next.is_some() { 6 } else { 8 };
+            if span < min_span {
+                continue;
+            }
+            let mid = a + span / 2;
+            for bar in a + 3..=b - 3 {
+                let count = if bars[bar].start_ms < midpoint_ms { early } else { late };
+                let alignment = phrase_alignment_bonus(bar, anchor);
+                // Only displace a detected cue for a phrase line, a saved
+                // phrase hint or a change at least as strong as that hint.
+                let musical = alignment > 0.0 || novelty[bar] >= PHRASE_HINT_BONUS;
+                if selected.len() >= TARGET_CUES && (count >= target || !musical) {
+                    continue;
+                }
+                let distance = bar.abs_diff(mid) as f32 / span as f32;
+                let score = novelty[bar] + alignment - distance * 0.4;
+                let rank = (count < target, span, score);
+                if rank > best_rank {
+                    best_rank = rank;
+                    best = Some(bar);
+                }
+            }
+        }
+        let Some(bar) = best else { break };
         let (label, color_index) = label_for_gap_bar(bar, bars, selected, first_drop, second_drop, last_audible);
         selected.push(Candidate {
             bar,
@@ -1698,6 +1681,14 @@ fn fill_to_eight(
             priority: 50,
             tight_before_drop: false,
         });
+    }
+
+    // Trim only halves over budget, preserving time order.
+    while selected.len() > TARGET_CUES {
+        let early = selected.partition_point(|c| c.position_ms < midpoint_ms);
+        let crowded = if early > target { 0..early } else { early..selected.len() };
+        let Some(index) = crowded.min_by_key(|&i| selected[i].priority) else { break };
+        selected.remove(index);
     }
 }
 
@@ -1873,6 +1864,7 @@ mod tests {
         let cues = detect_arrangement_cues(&frames, &beats, duration_ms, 12_800);
 
         assert_eq!(cues.len(), 8, "should always produce 8 cues for pads A–H: {cues:?}");
+        assert_eq!(cues.partition_point(|c| c.position_ms < duration_ms / 2), 4, "{cues:?}");
 
         // Strictly increasing and all snapped to bar downbeats (multiples of 1875 ms).
         for pair in cues.windows(2) {
@@ -1888,11 +1880,21 @@ mod tests {
         assert!(labels.contains(&"Drop"), "expected Drop in {labels:?}");
         assert!(labels.contains(&"Break 2"), "expected Break 2 in {labels:?}");
         assert!(labels.contains(&"Drop 2"), "expected Drop 2 in {labels:?}");
+        assert!(labels.contains(&"Drop 2B"), "expected the later switch-up in {labels:?}");
         assert!(labels.contains(&"Outro"), "expected Outro in {labels:?}");
         assert!(
             labels.contains(&"Fake") || labels.contains(&"Break") || labels.contains(&"Bass"),
             "expected pre-drop arrangement landmark in {labels:?}"
         );
+    }
+
+    #[test]
+    fn keeps_musical_cues_when_the_second_half_is_silent() {
+        let (mut frames, _, duration_ms) = synthetic_edm_track();
+        frames.resize(frames.len() * 2, BandFrame::default());
+        let cues = detect_arrangement_cues(&frames, &grid_for_bars(256, 1_875), duration_ms * 2, 12_800);
+        assert_eq!(cues.len(), 8, "{cues:?}");
+        assert!(cues.iter().all(|c| c.position_ms < duration_ms), "{cues:?}");
     }
 
     /// 16 bars of kick-free pad, then 16 bars with a 50 Hz bass, at 125 BPM
@@ -1994,6 +1996,7 @@ mod tests {
         let frames = vec![BandFrame { low: 0.7, mid: 0.7, high: 0.7 }; 400];
         let cues = detect_arrangement_cues(&frames, &[], 240_000, 12_800);
         assert_eq!(cues.len(), 8);
+        assert_eq!(cues.partition_point(|c| c.position_ms < 120_000), 4, "{cues:?}");
         assert_eq!(cues[0].label, "Intro");
     }
 
@@ -2039,6 +2042,7 @@ mod tests {
         assert_eq!(bar_of("Intro"), Some(0), "{cues:?}");
         assert_eq!(bar_of("Drop"), Some(48), "{cues:?}");
         assert_eq!(bar_of("Break 2"), Some(88), "{cues:?}");
+        assert_eq!(cues[4].label, "Break 2", "the midpoint starts the second half");
         assert_eq!(bar_of("Drop 2"), Some(120), "{cues:?}");
         assert_eq!(bar_of("Bridge"), Some(160), "{cues:?}");
         assert_eq!(bar_of("Outro"), Some(168), "{cues:?}");
@@ -2149,6 +2153,7 @@ mod tests {
         assert_eq!(bar_of("Drop"), Some(48), "{cues:?}");
         assert_eq!(bar_of("Break 2"), Some(80), "{cues:?}");
         assert_eq!(bar_of("Drop 2"), Some(112), "{cues:?}");
+        assert_eq!(cues.partition_point(|c| c.position_ms < total_bars * bar_ms / 2), 4, "{cues:?}");
         assert_eq!(bar_of("Bridge"), Some(144), "{cues:?}");
         assert_eq!(bar_of("Outro"), Some(152), "{cues:?}");
     }
