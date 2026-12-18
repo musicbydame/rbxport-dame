@@ -960,7 +960,7 @@
   "RESET": "SIFIRLAMA",
   "Player tempo in BPM": "Çalar temposu (BPM)",
   "Toggle tempo slider": "Tempo kaydırıcısını değiştir",
-  "Double-click to enter BPM": "BPM girmek için çift tıklayın",
+  "Double-click to enter BPM. Drag up or down to adjust.": "BPM girmek için çift tıklayın. Ayarlamak için yukarı veya aşağı sürükleyin.",
   "block": "blok",
   "This section has tempo changes. Replace them with a constant tempo?": "Bu bölümde tempo değişiklikleri var. Bunları sabit bir tempoyla değiştirmek mi istiyorsunuz?",
   "downbeat": "kötümser",

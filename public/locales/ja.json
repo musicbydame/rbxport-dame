@@ -983,7 +983,7 @@
   "RESET": "リセット",
   "Player tempo in BPM": "プレーヤーのテンポ (BPM)",
   "Toggle tempo slider": "テンポスライダーを切り替えます",
-  "Double-click to enter BPM": "ダブルクリックしてBPMを入力します",
+  "Double-click to enter BPM. Drag up or down to adjust.": "ダブルクリックでBPMを入力します。上下にドラッグして調整できます。",
   "block": "ブロック",
   "This section has tempo changes. Replace them with a constant tempo?": "このセクションにはテンポ変更があります。一定のテンポに置き換えますか?",
   "downbeat": "憂鬱な",

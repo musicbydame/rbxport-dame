@@ -969,7 +969,7 @@
   "RESET": "RÉINITIALISER",
   "Player tempo in BPM": "Tempo de la platine en BPM",
   "Toggle tempo slider": "Basculer le curseur de tempo",
-  "Double-click to enter BPM": "Double-cliquez pour saisir le BPM",
+  "Double-click to enter BPM. Drag up or down to adjust.": "Double-cliquez pour saisir le BPM. Faites glisser vers le haut ou le bas pour le régler.",
   "block": "bloquer",
   "This section has tempo changes. Replace them with a constant tempo?": "Cette section comporte des changements de tempo. Les remplacer par un tempo constant ?",
   "downbeat": "pessimiste",

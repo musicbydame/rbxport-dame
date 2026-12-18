@@ -962,7 +962,7 @@
   "RESET": "RESET",
   "Player tempo in BPM": "Decktempo in BPM",
   "Toggle tempo slider": "Schakel de temposchuifregelaar in",
-  "Double-click to enter BPM": "Dubbelklik om BPM in te voeren",
+  "Double-click to enter BPM. Drag up or down to adjust.": "Dubbelklik om de BPM in te voeren. Sleep omhoog of omlaag om de waarde aan te passen.",
   "block": "blok",
   "This section has tempo changes. Replace them with a constant tempo?": "Deze sectie bevat tempowisselingen. Vervangen door een constant tempo?",
   "downbeat": "somber",

@@ -963,7 +963,7 @@
   "RESET": "ΕΠΑΝΑΦΟΡΑ",
   "Player tempo in BPM": "Τέμπο deck σε BPM",
   "Toggle tempo slider": "Εναλλαγή ρυθμιστικού ρυθμού",
-  "Double-click to enter BPM": "Κάντε διπλό κλικ για να εισαγάγετε το BPM",
+  "Double-click to enter BPM. Drag up or down to adjust.": "Κάντε διπλό κλικ για να εισαγάγετε το BPM. Σύρετε προς τα πάνω ή προς τα κάτω για ρύθμιση.",
   "block": "μπλοκ",
   "This section has tempo changes. Replace them with a constant tempo?": "Αυτή η ενότητα έχει αλλαγές ρυθμού. Να τα αντικαταστήσετε με σταθερό ρυθμό;",
   "downbeat": "αποτυχημένος",

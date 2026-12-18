@@ -80,7 +80,7 @@ export const DualHead = memo(function DualHead({
               <span className={styles.cell}>
                 <TimeReadouts source={positionSource} total={total} classes={styles} />
               </span>
-              <TempoToggle className={styles.cell} bpmX100={bpmX100} baseBpmX100={baseBpmX100} onBpmChange={onBpmChange} />
+              <TempoToggle key={track.id} className={styles.cell} bpmX100={bpmX100} baseBpmX100={baseBpmX100} onBpmChange={onBpmChange} />
             </>
           ) : null}
         </div>

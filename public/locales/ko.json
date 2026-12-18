@@ -948,7 +948,7 @@
   "RESET": "재설정",
   "Player tempo in BPM": "플레이어 템포 (BPM)",
   "Toggle tempo slider": "템포 슬라이더 전환",
-  "Double-click to enter BPM": "BPM을 입력하려면 두 번 클릭하세요.",
+  "Double-click to enter BPM. Drag up or down to adjust.": "두 번 클릭하여 BPM을 입력하세요. 위아래로 드래그하여 조절하세요.",
   "block": "블록",
   "This section has tempo changes. Replace them with a constant tempo?": "이 섹션에는 템포 변경이 있습니다. 일정한 템포로 교체하시겠습니까?",
   "downbeat": "낙담한",

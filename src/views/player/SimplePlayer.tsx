@@ -146,7 +146,7 @@ export const SimplePlayer = memo(function SimplePlayer({
               </span>
               <span className={styles.key} data-testid="simple-player-key">{formatKey(track.key, keyDisplay)}</span>
               <span className={styles.bpm} data-testid="simple-player-bpm">
-                <TempoToggle bpmX100={bpmX100} baseBpmX100={baseBpmX100} onBpmChange={onBpmChange} />
+                <TempoToggle key={track.id} bpmX100={bpmX100} baseBpmX100={baseBpmX100} onBpmChange={onBpmChange} />
               </span>
             </>
           ) : null}

@@ -967,7 +967,7 @@
   "RESET": "REINICIAR",
   "Player tempo in BPM": "Tempo del deck en BPM",
   "Toggle tempo slider": "Alternar control deslizante de tempo",
-  "Double-click to enter BPM": "Haga doble clic para ingresar BPM",
+  "Double-click to enter BPM. Drag up or down to adjust.": "Haga doble clic para introducir los BPM. Arrastre hacia arriba o hacia abajo para ajustarlos.",
   "block": "bloquear",
   "This section has tempo changes. Replace them with a constant tempo?": "Esta sección tiene cambios de tempo. ¿Reemplazarlos con un tempo constante?",
   "downbeat": "pesimista",

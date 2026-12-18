@@ -959,7 +959,7 @@
   "RESET": "RESETOVAT",
   "Player tempo in BPM": "Tempo přehrávače v BPM",
   "Toggle tempo slider": "Přepnout posuvník tempa",
-  "Double-click to enter BPM": "Dvojitým kliknutím zadejte BPM",
+  "Double-click to enter BPM. Drag up or down to adjust.": "Dvojklikem zadejte BPM. Tažením nahoru nebo dolů hodnotu upravíte.",
   "block": "blokovat",
   "This section has tempo changes. Replace them with a constant tempo?": "Tato sekce má změny tempa. Nahradit je konstantním tempem?",
   "downbeat": "ponižující",

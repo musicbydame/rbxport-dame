@@ -952,7 +952,7 @@
   "RESET": "NULSTIL",
   "Player tempo in BPM": "Decktempo i BPM",
   "Toggle tempo slider": "Skift temposkyderen",
-  "Double-click to enter BPM": "Dobbeltklik for at indtaste BPM",
+  "Double-click to enter BPM. Drag up or down to adjust.": "Dobbeltklik for at indtaste BPM. Træk op eller ned for at justere.",
   "block": "blokere",
   "This section has tempo changes. Replace them with a constant tempo?": "Denne sektion har tempoændringer. Vil du erstatte dem med et konstant tempo?",
   "downbeat": "nedslået",

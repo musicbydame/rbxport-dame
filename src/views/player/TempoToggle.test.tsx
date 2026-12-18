@@ -27,7 +27,43 @@ beforeEach(() => {
     </PreferencesProvider>,
   ));
 });
-afterEach(() => { act(() => root.unmount()); host.remove(); });
+afterEach(() => { act(() => root.unmount()); host.remove(); vi.useRealTimers(); });
+
+function mouse(type: string, clientY: number) {
+  const event = new MouseEvent(type, { bubbles: true, clientY, detail: 1 });
+  act(() => { host.querySelector("button")!.dispatchEvent(event); });
+}
+
+it("drags from the starting BPM without toggling the slider on release", () => {
+  vi.useFakeTimers();
+  mouse("mousedown", 50);
+  mouse("mousemove", 48);
+  expect(changed).not.toHaveBeenCalled();
+  mouse("mousemove", 30);
+  expect(changed).toHaveBeenLastCalledWith(130);
+  mouse("mousemove", 55);
+  expect(changed).toHaveBeenLastCalledWith(127.5);
+  mouse("mouseup", 55);
+  mouse("click", 55);
+  vi.runAllTimers();
+  expect(update).not.toHaveBeenCalled();
+
+  mouse("mousedown", 50);
+  mouse("mousemove", 51);
+  mouse("mouseup", 51);
+  mouse("click", 51);
+  vi.runAllTimers();
+  expect(update).toHaveBeenCalledTimes(1);
+});
+
+it("keeps a long drag within the engine's speed limits", () => {
+  mouse("mousedown", 1500);
+  mouse("mousemove", 0);
+  expect(changed).toHaveBeenLastCalledWith(256);
+  mouse("mousemove", 3000);
+  expect(changed).toHaveBeenLastCalledWith(64);
+  mouse("mouseup", 3000);
+});
 
 it("edits playback BPM on a double click without opening the slider", () => {
   const button = host.querySelector("button")!;

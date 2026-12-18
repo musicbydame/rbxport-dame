@@ -961,7 +961,7 @@
   "RESET": "ZURÜCKSETZEN",
   "Player tempo in BPM": "Deck-Tempo in BPM",
   "Toggle tempo slider": "Tempo-Schieberegler umschalten",
-  "Double-click to enter BPM": "Doppelklicken, um BPM einzugeben",
+  "Double-click to enter BPM. Drag up or down to adjust.": "Doppelklicken, um die BPM einzugeben. Zum Anpassen nach oben oder unten ziehen.",
   "block": "blockieren",
   "This section has tempo changes. Replace them with a constant tempo?": "In diesem Abschnitt gibt es Tempowechsel. Durch ein konstantes Tempo ersetzen?",
   "downbeat": "niedergeschlagen",

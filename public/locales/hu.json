@@ -959,7 +959,7 @@
   "RESET": "RESET",
   "Player tempo in BPM": "Lejátszó tempója BPM-ben",
   "Toggle tempo slider": "Tempocsúszka váltása",
-  "Double-click to enter BPM": "Kattintson duplán a BPM megadásához",
+  "Double-click to enter BPM. Drag up or down to adjust.": "Kattintson duplán a BPM megadásához. A módosításhoz húzza felfelé vagy lefelé.",
   "block": "blokk",
   "This section has tempo changes. Replace them with a constant tempo?": "Ebben a szakaszban tempóváltások vannak. Állandó tempóra cserélni?",
   "downbeat": "levert",

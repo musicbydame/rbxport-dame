@@ -966,7 +966,7 @@
   "RESET": "СБРОС",
   "Player tempo in BPM": "Темп плеера в BPM",
   "Toggle tempo slider": "Переключить ползунок темпа",
-  "Double-click to enter BPM": "Дважды щелкните, чтобы ввести BPM",
+  "Double-click to enter BPM. Drag up or down to adjust.": "Дважды щелкните, чтобы ввести BPM. Для регулировки перетащите вверх или вниз.",
   "block": "блокировать",
   "This section has tempo changes. Replace them with a constant tempo?": "В этом разделе есть изменения темпа. Заменить их постоянным темпом?",
   "downbeat": "мрачный",

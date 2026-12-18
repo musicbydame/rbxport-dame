@@ -96,6 +96,36 @@ test("clicking the tempo readout toggles the tempo slider", async ({ page }) => 
   await expect(page.getByRole("slider", { name: "Tempo", exact: true })).toHaveCount(0);
 });
 
+test("dragging and typing BPM affect only the current track", async ({ page }) => {
+  await open(page);
+  await load(page);
+  const bpm = player(page).getByTestId("player-bpm");
+  const original = await bpm.innerText();
+  const titles = page.locator('[role="gridcell"][data-col="title"]');
+  await titles.first().dblclick();
+  await expect(player(page).getByTestId("player-title")).toHaveText(await titles.first().innerText());
+  const first = Number(await bpm.innerText());
+  expect(first).toBeGreaterThan(0);
+  const box = (await bpm.boundingBox())!;
+  const x = box.x + box.width / 2;
+  const y = box.y + box.height / 2;
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await page.mouse.move(x, y - 20, { steps: 5 });
+  await expect(bpm).toHaveText((first + 2).toFixed(2));
+  await page.mouse.up();
+  await load(page);
+  await expect(bpm).toHaveText(original);
+  await expect(bpm).toHaveAttribute("aria-expanded", "false");
+  await bpm.dblclick();
+  const input = player(page).getByRole("textbox", { name: "Player tempo in BPM" });
+  await input.fill("130.50");
+  await input.press("Enter");
+  await expect(bpm).toHaveText("130.50");
+  await titles.first().dblclick();
+  await expect(bpm).toHaveText(first.toFixed(2));
+});
+
 test("View › Color offers RGB and Blue and the four hot cue colours, and keeps them", async ({ page }) => {
   await open(page);
   const dialog = await prefs(page);
@@ -376,11 +406,6 @@ test("the player's ≡ opens rekordbox's own menu, and its choices are the View 
   await page.keyboard.press("Escape");
 });
 
-// Typing a BPM directly and dragging the readout to open a fader popup were
-// TempoField's; the deck tempo slider that replaced it (0bd2668, 2026-09-20)
-// is covered by "the deck tempo slider cycles ranges, resets, and can be
-// hidden" below. What is left here, and unique to this test, is the key
-// shift, which that redesign did not touch.
 test("a BPM's key can be shifted a semitone either way, independent of tempo", async ({ page }) => {
   await open(page);
   await load(page);

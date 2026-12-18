@@ -956,7 +956,7 @@
   "RESET": "ÅTERSTÄLL",
   "Player tempo in BPM": "Decktempo i BPM",
   "Toggle tempo slider": "Växla temporeglaget",
-  "Double-click to enter BPM": "Dubbelklicka för att ange BPM",
+  "Double-click to enter BPM. Drag up or down to adjust.": "Dubbelklicka för att ange BPM. Dra uppåt eller nedåt för att justera.",
   "block": "block",
   "This section has tempo changes. Replace them with a constant tempo?": "Det här avsnittet har tempoändringar. Ersätta dem med ett konstant tempo?",
   "downbeat": "nedslående",

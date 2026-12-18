@@ -965,7 +965,7 @@
   "RESET": "重置",
   "Player tempo in BPM": "播放器速度 (BPM)",
   "Toggle tempo slider": "切換速度滑桿",
-  "Double-click to enter BPM": "雙擊輸入 BPM",
+  "Double-click to enter BPM. Drag up or down to adjust.": "按兩下輸入 BPM。上下拖曳即可調整。",
   "block": "區塊",
   "This section has tempo changes. Replace them with a constant tempo?": "這一段有節奏變化。用恆定的節奏替換它們？",
   "downbeat": "悲觀的",
