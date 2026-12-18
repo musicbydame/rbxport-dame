@@ -473,18 +473,41 @@ describe("SyncManager", () => {
     expect(ejectDevice).not.toHaveBeenCalled();
   });
 
+  it("fills one bar across the entire export and resets only for a new job", () => {
+    const path = "/Volumes/USB B";
+    let sequence = 0;
+    const update = (state: ExportProgress["state"], done = 0, total = 0, jobId = "1") => {
+      act(() => exportProgress?.({ path, state, done, total, title: "", jobId, sequence: ++sequence }));
+      const meter = host.querySelector<HTMLProgressElement>('progress[aria-label="Exporting USB B"]');
+      expect(meter?.hasAttribute("value")).toBe(true);
+      return meter!.value;
+    };
+    const values = [
+      update("preparing"), update("planning", 9, 10), update("checking", 0, 10),
+      update("copying", 5, 10), update("copying", 10, 10), update("database"),
+      update("verifying"), update("publishing"), update("publishing", 1, 20),
+      update("publishing", 20, 20), update("finalizing"),
+    ];
+    expect(values).toEqual([...values].sort((a, b) => a - b));
+    expect(values[0]).toBe(0);
+    expect(values[3]).toBeGreaterThan(values[1]!);
+    expect(values.at(-1)).toBeLessThan(100);
+    expect(update("done")).toBe(100);
+    expect(update("preparing", 0, 0, "2")).toBe(0);
+  });
+
   it("shows per-device progress and lets the window close while exporting", () => {
     const job: ExportProgress = { path: "/Volumes/USB B", state: "copying", done: 3, total: 10, title: "Track" };
     act(() => exportProgress?.(job));
     const meter = host.querySelector<HTMLProgressElement>('progress[aria-label="Exporting USB B"]');
-    expect(meter?.value).toBe(30);
-    expect(host.textContent).toContain("Copying audio30%Track");
+    expect(meter?.value).toBe(34);
+    expect(host.textContent).toContain("Copying audio34%Track");
     const background = [...host.querySelectorAll("button")].find(button => button.textContent === "Run in background");
     expect(background?.disabled).toBe(false);
     click(background ?? null);
     expect(onClose).toHaveBeenCalled();
     act(() => exportProgress?.({ ...job, done: 10 }));
-    expect(meter?.value).toBe(100);
+    expect(meter?.value).toBe(90);
     act(() => exportProgress?.({ ...job, state: "done", done: 10 }));
     expect(meter?.value).toBe(100);
     expect(meter?.dataset.state).toBe("done");
@@ -1304,7 +1327,7 @@ it("keeps devices and conversion progress visible while a stick's library read w
   });
   await settle();
   for (const name of ["USB A", "USB B", "USB C"]) expect(box(name)).not.toBeNull();
-  expect(host.querySelector('progress[aria-label="Exporting USB C"]')?.getAttribute("value")).toBe("25");
+  expect(host.querySelector('progress[aria-label="Exporting USB C"]')?.getAttribute("value")).toBe("30");
   expect(host.textContent).toContain("Converting track");
   // No device-library reply has been needed to render the device or its job.
   act(() => { finishRead?.({ selected: [], onDevice: ["Converted playlist"], automatic: false }); });
@@ -1370,7 +1393,7 @@ it("does not apply older progress sequences or jobs to an active export", () => 
   act(() => exportProgress?.(job));
   act(() => exportProgress?.({ ...job, state: "failed", title: "Late event", sequence: 4 }));
   act(() => exportProgress?.({ ...job, state: "done", jobId: "19", sequence: 100 }));
-  expect(host.textContent).toContain("Copying audio20%Current"); expect(host.textContent).not.toContain("Late event");
+  expect(host.textContent).toContain("Copying audio26%Current"); expect(host.textContent).not.toContain("Late event");
 });
 
 it("stops each cancellable stick but leaves publication alone", async () => {

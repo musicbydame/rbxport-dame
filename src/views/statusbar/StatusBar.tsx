@@ -3,16 +3,15 @@ import { Bug, Heart } from "lucide-react";
 import type { ReactNode } from "react";
 import { useTooltip } from "@/store/usePreferences";
 import { refusal } from "@/lib/menu";
-import type { ExportProgress } from "@/ipc/types";
 import type { JobView } from "@/lib/jobQueue";
 import { useTranslation } from "@/i18n";
-import { stageLabel, stagePercent } from "@/lib/exportProgress";
+import { stageLabel, type ExportJob } from "@/lib/exportProgress";
 
 export interface StatusBarProps {
   /** Long library operations: the running one first, then those waiting. */
   jobs?: readonly JobView[];
   onStopJob?: ((id: number) => void) | undefined;
-  exports?: readonly (ExportProgress & { name: string })[];
+  exports?: readonly (ExportJob & { name: string })[];
   /** The build's version, shown beside the name; null until it is read. */
   version?: string | null;
   /** General status text; empty when idle. */
@@ -83,7 +82,7 @@ export function StatusBar({
     ? Math.min(100, Math.max(0, Math.floor(analysisProgress.completed / analysisProgress.total * 100))) : 0;
   const backupPercent = backupProgress && backupProgress.totalBytes > 0
     ? Math.min(100, Math.max(0, Math.floor(backupProgress.copiedBytes / backupProgress.totalBytes * 100))) : 0;
-  const measured = exports.map(stagePercent);
+  const measured = exports.map(job => job.percent);
   const exportPercent = measured.length > 0 && measured.every((n): n is number => n !== undefined)
     ? Math.floor(measured.reduce((sum, n) => sum + n, 0) / measured.length) : undefined;
   const activeExportStates = new Set(exports.filter(job => job.state !== "done").map(job => job.state));

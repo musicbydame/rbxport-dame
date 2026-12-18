@@ -1,8 +1,35 @@
 import { describe, expect, it } from "vitest";
 import type { ExportProgress } from "@/ipc/types";
-import { canStopExport, formatElapsed, isExportActive, stageLabel, stagePercent } from "./exportProgress";
+import { canStopExport, exportJob, formatElapsed, isExportActive, stageLabel, stagePercent } from "./exportProgress";
 
 const job: ExportProgress = { path: "/usb", state: "copying", done: 1, total: 4, title: "Track" };
+describe("overall USB progress", () => {
+  it("keeps source checks before planning separate from the track loop", () => {
+    const scan = exportJob({ ...job, state: "verifying-all" });
+    const first = exportJob({ ...job, state: "checking", done: 0 }, scan);
+    const last = exportJob({ ...job, state: "checking", done: 3 }, first);
+    const plan = exportJob({ ...job, state: "planning", done: 0 }, last);
+    const tracks = exportJob({ ...job, state: "checking", done: 3 }, plan);
+    expect(last.percent).toBeLessThan(plan.percent!);
+    expect(tracks.percent).toBeGreaterThan(plan.percent!);
+  });
+
+  it("keeps progress when a converted track starts copying from byte zero", () => {
+    const file = { ...job, tracksDone: 1, tracksTotal: 4, jobId: "1" };
+    const converted = exportJob({ ...file, state: "converting", unit: "milliseconds", done: 6000, total: 6000 });
+    const copy = exportJob({ ...file, unit: "bytes", bytesDone: 0, bytesTotal: 1000 }, converted);
+    expect(copy.percent).toBe(converted.percent);
+    expect(exportJob({ ...file, state: "cancelled" }, copy).percent).toBeUndefined();
+    expect(exportJob({ ...file, state: "preparing", jobId: "2" }, copy).percent).toBe(0);
+  });
+
+  it("handles an up-to-date export and keeps it complete during optional ejection", () => {
+    const done = exportJob({ ...job, state: "done", upToDate: true }, exportJob({ ...job, state: "preparing" }));
+    expect(done.percent).toBe(100);
+    expect(exportJob({ ...job, state: "ejecting" }, done).percent).toBe(100);
+  });
+});
+
 describe("export stage feedback", () => {
   it("uses bytes for copying and processed duration for conversion", () => {
     expect(stagePercent({ ...job, unit: "bytes", bytesDone: 800, bytesTotal: 1000 })).toBe(80);

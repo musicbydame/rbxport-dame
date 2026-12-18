@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
+import { exportJob } from "@/lib/exportProgress";
 import { StatusBar } from "./StatusBar";
 
 declare global {
@@ -60,16 +61,20 @@ it("leaves the messages as plain text without a Log window to open", () => {
 
 it("distinguishes full, staged, and mixed verification for multiple USBs", () => {
   const render = (states: readonly ("verifying-all" | "verifying")[]) => {
-    const exports = states.map((state, index) => ({ path: `/usb${index}`, name: `USB ${index}`, state, done: 0, total: 0, title: "" }));
+    const exports = states.map((state, index) => ({
+      ...exportJob({ path: `/usb${index}`, state, done: 0, total: 0, title: "" }), name: `USB ${index}`,
+    }));
     act(() => root.render(<StatusBar exports={exports} />));
   };
   render(["verifying-all", "verifying-all"]);
   expect(host.textContent).toContain("Verifying all files on 2 USBs");
-  expect(host.querySelector("progress")?.hasAttribute("value")).toBe(false);
+  expect(host.querySelector("progress")?.getAttribute("value")).toBe("0");
   render(["verifying", "verifying"]);
   expect(host.textContent).toContain("Verifying 2 USBs");
+  expect(host.querySelector("progress")?.value).toBe(92);
   render(["verifying-all", "verifying"]);
   expect(host.textContent).toContain("Syncing 2 USBs");
+  expect(host.querySelector("progress")?.value).toBe(46);
 });
 
 it("names read-only as a library state", () => {

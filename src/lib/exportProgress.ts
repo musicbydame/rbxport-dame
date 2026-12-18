@@ -26,6 +26,47 @@ function fraction(done: number, total: number): number | undefined {
   return total > 0 ? Math.min(1, Math.max(0, done / total)) : undefined;
 }
 
+export interface ExportJob extends ExportProgress {
+  percent: number | undefined;
+  checkingSources: boolean;
+}
+
+/** One running estimate per USB export, including events received mid-job. */
+export function exportJob(event: ExportProgress, previous?: ExportJob): ExportJob {
+  const prior = previous && previous.jobId === event.jobId && isExportActive(previous) ? previous : undefined;
+  // The optional full verification also emits "checking" before planning.
+  const checkingSources = event.state === "checking" && (prior?.state === "verifying-all" || !!prior?.checkingSources);
+  // A file can restart its byte count after conversion, or planning can
+  // revisit tracks. Keep the bar steady while the stage label changes.
+  const value = overallPercent(event, checkingSources);
+  const percent = value === undefined ? undefined : Math.max(prior?.percent ?? 0, value);
+  return { ...event, percent, checkingSources };
+}
+
+function overallPercent(event: ExportProgress, checkingSources: boolean): number | undefined {
+  const range = (start: number, end: number) => start + Math.floor((stagePercent(event) ?? 0) * (end - start) / 100);
+  if (event.state === "checking" && (checkingSources || event.unit === "bytes")) return range(0, 5);
+  switch (event.state) {
+    case "preparing":
+    case "recovering":
+    case "verifying-all": return 0;
+    case "planning": return range(5, 10);
+    // These stages alternate within the same track loop.
+    case "checking":
+    case "converting":
+    case "copying": return range(10, 90);
+    case "database": return 90;
+    case "verifying": return 92;
+    case "publishing": return range(94, 99);
+    case "finalizing": return 99;
+    // Ejection follows a successful, verified export.
+    case "ejecting":
+    case "done": return 100;
+    case "failed":
+    case "cancelled": return undefined;
+  }
+}
+
 /** Elapsed time as m:ss, or h:mm:ss from an hour. */
 export function formatElapsed(ms: number): string {
   const seconds = Math.max(0, Math.floor(ms / 1000));

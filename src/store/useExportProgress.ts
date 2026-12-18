@@ -1,16 +1,10 @@
 import { useEffect, useState } from "react";
 import { getBackend } from "@/ipc/client";
-import type { ExportProgress } from "@/ipc/types";
-import { isExportActive } from "@/lib/exportProgress";
-
-export function exportPercent(progress: ExportProgress): number {
-  return progress.state === "done" ? 100 : progress.total > 0
-    ? Math.min(99, Math.max(0, Math.floor(progress.done / progress.total * 100))) : 0;
-}
+import { exportJob, isExportActive, type ExportJob } from "@/lib/exportProgress";
 
 /** All windows follow the backend job, independently of the initiating view. */
 export function useExportProgress() {
-  const [jobs, setJobs] = useState<ReadonlyMap<string, ExportProgress>>(new Map());
+  const [jobs, setJobs] = useState<ReadonlyMap<string, ExportJob>>(new Map());
   useEffect(() => {
     let live = true;
     let batchStarted = false;
@@ -28,8 +22,8 @@ export function useExportProgress() {
             if (previous.jobId === progress.jobId && (previous.sequence ?? 0) >= (progress.sequence ?? 0)) return current;
           }
           const active = [...current.values()].some(isExportActive);
-          const next = progress.state === "preparing" && !active ? new Map<string, ExportProgress>() : new Map(current);
-          return next.set(progress.path, progress);
+          const next = progress.state === "preparing" && !active ? new Map<string, ExportJob>() : new Map(current);
+          return next.set(progress.path, exportJob(progress, previous));
         });
       });
       void backend.exportProgress().then(jobs => {
@@ -39,7 +33,7 @@ export function useExportProgress() {
           // and make one selected stick read as two in the aggregate meter.
           if (batchStarted) return current;
           const next = new Map(current);
-          for (const job of jobs) if (!updated.has(job.path)) next.set(job.path, job);
+          for (const job of jobs) if (!updated.has(job.path)) next.set(job.path, exportJob(job));
           return next;
         });
       }).catch(() => {});

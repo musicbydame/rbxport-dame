@@ -1,17 +1,16 @@
 import { useEffect, useState } from "react";
-import type { ExportProgress } from "@/ipc/types";
 import { useTranslation } from "@/i18n";
-import { canStopExport, formatElapsed, isExportActive, stageLabel, stagePercent } from "@/lib/exportProgress";
+import { canStopExport, formatElapsed, isExportActive, stageLabel, type ExportJob } from "@/lib/exportProgress";
 import { StopExport } from "./StopExport";
 import styles from "./ExportProgressDetails.module.css";
 
 /**
- * A device's export as three fixed lines under the bar: the stage and how far
- * through it, the track it is on, then the current file's figures and the time
+ * A device's export as three fixed lines under the bar: the stage and overall
+ * progress, the track it is on, then the current file's figures and the time
  * taken. Every line is always drawn, so the block keeps its height as stages
  * come and go.
  */
-export function ExportProgressDetails({ job, name, buttonClass }: { job: ExportProgress; name: string; buttonClass?: string | undefined }) {
+export function ExportProgressDetails({ job, name, buttonClass }: { job: ExportJob; name: string; buttonClass?: string | undefined }) {
   const t = useTranslation();
   const [sinceUpdate, setSinceUpdate] = useState(0);
   useEffect(() => {
@@ -21,7 +20,7 @@ export function ExportProgressDetails({ job, name, buttonClass }: { job: ExportP
     const timer = window.setInterval(() => setSinceUpdate(Date.now() - received), 1000);
     return () => window.clearInterval(timer);
   }, [job]);
-  const percent = stagePercent(job);
+  const { percent } = job;
   const bytes = (value: number) => value >= 1024 ** 3 ? `${(value / 1024 ** 3).toFixed(1)} GB` : `${(value / 1024 ** 2).toFixed(1)} MB`;
   const elapsed = (job.elapsedMs ?? 0) + sinceUpdate;
   // The track this file belongs to, where the stage goes track by track.

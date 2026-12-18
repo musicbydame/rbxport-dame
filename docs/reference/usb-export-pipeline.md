@@ -234,25 +234,26 @@ manifest, and re-ticks the playlists the stick was last synced with.
 
 ### Progress, cancellation, and errors
 
-- **Per-stage progress.** `useExportProgress` (`src/store/useExportProgress.ts`)
+- **Per-device progress.** `useExportProgress` (`src/store/useExportProgress.ts`)
   subscribes to `export:progress`. On mount it also reads `exportProgress()`,
   so a window that opens mid-export still shows the current state. Jobs are
   keyed by mount path, and a `preparing` event when no job is active starts
   a new batch. Each event carries `jobId` and `sequence`; an event from an
   older job, or an older sequence of the same job, is ignored.
-- **States.** `preparing`, `recovering`, `planning`, `checking`,
+- **States.** `preparing`, `recovering`, `verifying-all`, `planning`, `checking`,
   `converting`, `copying`, `database`, `verifying`, `publishing`,
   `finalizing`, `ejecting`, then `done`, `failed`, or `cancelled`.
   `stageLabel` in `src/lib/exportProgress.ts` names each one; `done` reads
   "Already up to date", "Export complete", or "Export complete with
   warnings".
-- **Measures.** `stagePercent` measures the current stage in its own unit:
-  bytes for checking and copying, milliseconds of audio for conversion,
-  tracks otherwise. A per-file event also carries `tracksDone`/`tracksTotal`,
-  so the bar fills across the whole stage. `recovering`, `database`,
-  `verifying`, `publishing`, `finalizing`, and `ejecting` report no
-  percentage. Elapsed time, bytes per second, and reused/copied/converted
-  counters are shown alongside.
+- **Overall percentage.** `exportJob` in `src/lib/exportProgress.ts` estimates
+  progress for each USB. Initial checks and planning use the first 10%.
+  Checking, converting, and copying share 10–90% because they alternate
+  within the track loop. Per-file byte or duration counts contribute to
+  the current track's share. Database work, verification, and saving use
+  the remaining range. Saving counts published files. The bar holds at
+  99% during final checks and reaches 100% on success. It never moves
+  backwards within a job. The status bar averages the per-device values.
 - **Per-stick status line.** `sync:progress` (`SyncProgress`: `writing`,
   `ejecting`, `done`, or `failed`) drives the Sync Manager's one-line status.
 - **Stop.** `StopExport` calls `cancelExport(path)`. A Stop button is shown
