@@ -250,7 +250,7 @@ export function usePlayback(trackId: string | null, DECK: DeckId = DEFAULT_DECK,
   const deferredSeek = useRef<number | null>(null);
   const engineTempo = useRef(1);
   // Ticks still describe the audio clock while a new tempo is in flight.
-  // Keep the requested tempo for the display and the next load until it lands.
+  // Keep the requested tempo visible until the engine confirms it.
   const tempoIntent = useRef<{ value: number; sent: boolean } | null>(null);
   const desiredMasterTempo = useRef(false);
   const desiredKeyShift = useRef(0);
@@ -362,6 +362,11 @@ export function usePlayback(trackId: string | null, DECK: DeckId = DEFAULT_DECK,
     setPlaying(false);
     setError(null);
     if (!restore) {
+      // A fresh load starts at the file's own speed. Only an engine rebuild
+      // should reapply the previous rate or an outstanding tempo request.
+      tempoIntent.current = null;
+      engineTempo.current = 1;
+      setTempoState(1);
       setDuration(0);
       setLoopState(null);
       desiredLoop.current = null;

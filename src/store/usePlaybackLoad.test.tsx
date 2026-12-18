@@ -132,7 +132,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it("keeps the requested tempo across load when a tick still reports the old tempo", async () => {
+it("keeps a requested reset visible when a tick still reports the old tempo", async () => {
   const first = loads[0]!;
   finish(first);
   await settle();
@@ -157,7 +157,7 @@ it("keeps the requested tempo across load when a tick still reports the old temp
   expect(deck.tempo).toBe(1);
 });
 
-it("carries the observed native tempo when there is no local request", async () => {
+it("starts a new track at its original tempo after a native speed change", async () => {
   finish(loads[0]!);
   await settle();
   act(() => tick({
@@ -166,12 +166,13 @@ it("carries the observed native tempo when there is no local request", async () 
   }));
   expect(deck.tempo).toBe(0.75);
   await select("track-b");
+  expect(deck.tempo).toBe(1);
   finish(loads[1]!);
   await settle();
-  expect(tempoWrites.at(-1)).toBe(0.75);
+  expect(tempoWrites.at(-1)).toBe(1);
 });
 
-it("continues to adopt native tempo changes after the local request lands", async () => {
+it("restores the latest native tempo when the audio engine restarts", async () => {
   finish(loads[0]!);
   await settle();
   act(() => deck.setTempo(1.001));
@@ -183,7 +184,8 @@ it("continues to adopt native tempo changes after the local request lands", asyn
   act(() => reportTempo(Math.fround(1.001)));
   act(() => reportTempo(0.75));
   expect(deck.tempo).toBe(0.75);
-  await select("track-b");
+  act(() => reset());
+  await settle();
   finish(loads[1]!);
   await settle();
   expect(tempoWrites.at(-1)).toBe(0.75);
@@ -225,10 +227,33 @@ it("leaves a newer tempo request in place when an older command fails", async ()
   await act(async () => { rejectOlder(new Error("older tempo failed")); await done(); });
   expect(deck.tempo).toBe(1.25);
   expect(deck.error).toBeNull();
-  await select("track-b");
+  act(() => reset());
+  await settle();
   finish(loads[1]!);
   await settle();
   expect(tempoWrites.at(-1)).toBe(1.25);
+});
+
+it.each(["next track", "explicit reload"])("drops an unconfirmed tempo on %s", async (kind) => {
+  finish(loads[0]!);
+  await settle();
+  act(() => deck.setTempo(1.25));
+  await settle();
+  expect(deck.tempo).toBe(1.25);
+  if (kind === "explicit reload") intent++;
+  await select(kind === "explicit reload" ? track : "track-b");
+  expect(deck.tempo).toBe(1);
+  finish(loads[1]!);
+  await settle();
+  expect(tempoWrites.at(-1)).toBe(1);
+});
+
+it("applies a BPM change made while the new track opens", async () => {
+  await select("track-b");
+  act(() => deck.setTempo(1.1));
+  finish(loads[1]!);
+  await settle();
+  expect(tempoWrites.at(-1)).toBe(1.1);
 });
 
 it("restores the observed tempo when the current tempo command fails", async () => {
