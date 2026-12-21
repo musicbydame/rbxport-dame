@@ -26,7 +26,16 @@ pub fn verify(root: &Path) -> Result<VerifyReport> {
     let snapshot = Snapshot::read(root)?;
     let mut report = verify_staged(root, root, &snapshot, &BTreeSet::new())?;
     if let Some(manifest) = crate::Manifest::load(root) {
+        // On restart the in-memory publication plan is gone. The staged
+        // manifest still records actual copy sizes, including conversions.
+        let recovering = rbl_core::durable::Publication::validation_pending(root, crate::PUBLICATION);
         for track in manifest.tracks {
+            if let Some((size, _)) = track.copy_stamp.filter(|_| recovering && !track.in_place) {
+                let audio = crate::checked_under(root, &track.audio)?;
+                if crate::copy_stamp(&audio)?.is_none_or(|stamp| stamp.0 != size) {
+                    report.errors.push(format!("Incomplete audio after interrupted export: {}", track.audio));
+                }
+            }
             for extension in track.analysis_extensions {
                 let path = format!("{}/ANLZ0000.{extension}", track.anlz_dir);
                 let file = crate::checked_under(root, &path)?;

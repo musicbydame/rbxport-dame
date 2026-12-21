@@ -596,6 +596,8 @@ fn a_verification_still_owed_is_judged_by_whether_it_passes() {
     let rig = Rig::new();
     rig.journal(&[], &[(CATALOG, &rig.bad)], &[".verification-required"]);
     let audio = walk_files(&rig.root().join("Contents")).into_iter().next().unwrap();
+    std::fs::write(&audio, b"short").unwrap();
+    rig.assert_gate_matches_recovery("truncated audio must fail verification", true);
     std::fs::remove_file(audio).unwrap();
     rig.assert_gate_matches_recovery("verification fails and the bad previous comes back", true);
     rig.assert_refused_by_sync("verification fails and the bad previous comes back");
