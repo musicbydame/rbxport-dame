@@ -1,5 +1,5 @@
 use crate::{snapshot::{Library, Snapshot}, Result};
-use std::{collections::BTreeSet, path::Path};
+use std::{collections::{BTreeMap, BTreeSet}, path::Path};
 #[derive(Debug, Clone, Default)]
 pub struct VerifyReport {
     pub parsed: bool,
@@ -174,14 +174,9 @@ pub(crate) fn verify_staged_incremental(
         report.errors.push("Duplicate track IDs".into());
     }
     verify_assets(root, legacy, &resolve, absent, trusted, &mut report)?;
-    let playlists: BTreeSet<_> = legacy.playlists.iter().map(|p| p.id).collect();
+    let playlists: BTreeMap<_, _> = legacy.playlists.iter().map(|p| (p.id, p)).collect();
     for p in &legacy.playlists {
-        if p.parent != 0
-            && !legacy
-                .playlists
-                .iter()
-                .any(|n| n.id == p.parent && n.folder)
-        {
+        if p.parent != 0 && !playlists.get(&p.parent).is_some_and(|n| n.folder) {
             report
                 .errors
                 .push(format!("Missing parent folder for {}", p.name));
@@ -193,11 +188,7 @@ pub(crate) fn verify_staged_incremental(
                 report.errors.push("Playlist folder cycle".into());
                 break;
             }
-            parent = legacy
-                .playlists
-                .iter()
-                .find(|n| n.id == parent)
-                .map_or(0, |n| n.parent);
+            parent = playlists.get(&parent).map_or(0, |n| n.parent);
         }
         if p.folder && !p.tracks.is_empty() {
             report
@@ -302,6 +293,7 @@ fn verify_assets(
     trusted: &BTreeSet<String>,
     report: &mut VerifyReport,
 ) -> Result<()> {
+    let root_name = crate::export_root_name(root)?;
     let mut paths = BTreeSet::new();
     for track in &legacy.tracks {
         if !paths.insert(crate::path_key(&track.path)) {
@@ -316,7 +308,7 @@ fn verify_assets(
             report.missing_audio.push(track.path.clone());
         }
         if !track.analysis.is_empty() {
-            let directory = crate::analysis_directory(&track.path, crate::export_root_name(root)?);
+            let directory = crate::analysis_directory(&track.path, root_name);
             let expected = format!("{directory}/ANLZ0000.DAT");
             // Or the slot rekordbox gave a track whose directory another
             // track already had (`crate::anlz_slot`): its `PPTH`, checked
@@ -334,11 +326,11 @@ fn verify_assets(
                 report.errors.push(format!("Analysis path is not discoverable by the CDJ: {} (expected {expected})", track.analysis));
             }
             let base = Path::new(&track.analysis);
-            let companions_trusted = ["DAT", "EXT", "2EX"].iter().all(|ext| {
+            let companions_trusted = || ["EXT", "2EX"].iter().all(|ext| {
                 let relative = base.with_extension(ext).to_string_lossy().trim_start_matches('/').to_owned();
                 trusted.contains(&relative) || resolve(&relative).is_ok_and(|p| !p.exists())
             });
-            if companions_trusted && trusted.contains(track.analysis.trim_start_matches('/')) {
+            if trusted.contains(track.analysis.trim_start_matches('/')) && companions_trusted() {
                 report.analysis_present += 1;
                 continue;
             }
@@ -349,11 +341,17 @@ fn verify_assets(
                 let mut detail = false;
                 let mut grid = false;
                 for extension in ["DAT", "EXT", "2EX"] {
-                    let relative = Path::new(&track.analysis).with_extension(extension).to_string_lossy().into_owned();
-                    let companion = resolve(&relative)?;
-                    if !companion.is_file() { continue; }
-                    let parsed = std::fs::read(&companion).map_err(std::io::Error::other).and_then(|bytes| {
-                        crate::incremental::read_bytes(&companion, bytes.len() as u64);
+                    let relative = base.with_extension(extension).to_string_lossy().into_owned();
+                    let other;
+                    let companion = if extension == "DAT" {
+                        &path
+                    } else {
+                        other = resolve(&relative)?;
+                        if !other.is_file() { continue; }
+                        &other
+                    };
+                    let parsed = std::fs::read(companion).map_err(std::io::Error::other).and_then(|bytes| {
+                        crate::incremental::read_bytes(companion, bytes.len() as u64);
                         rbl_anlz::parse(&bytes).map_err(std::io::Error::other)
                     });
                     match parsed {
@@ -401,6 +399,27 @@ fn verify_assets(
 mod tests {
     use super::*;
     use crate::snapshot::{Playlist, Track};
+
+    #[test]
+    fn new_analysis_resolves_each_companion_once() {
+        let root = tempfile::tempdir().unwrap();
+        let path = "/Contents/track.wav";
+        let directory = crate::analysis_directory(path, "PIONEER");
+        let analysis = format!("{directory}/ANLZ0000.DAT");
+        let dat = root.path().join(analysis.trim_start_matches('/'));
+        std::fs::create_dir_all(dat.parent().unwrap()).unwrap();
+        std::fs::write(&dat, rbl_anlz::AnlzBuilder::new().path(path).finish()).unwrap();
+        let track = Track { path: path.into(), analysis, ..Track::default() };
+        let library = Library { tracks: vec![track], ..Library::default() };
+        let calls = std::cell::Cell::new(0);
+        let mut report = VerifyReport::default();
+        verify_assets(root.path(), &library, &|relative| {
+            calls.set(calls.get() + 1);
+            crate::checked_under(root.path(), relative)
+        }, &BTreeSet::new(), &BTreeSet::new(), &mut report).unwrap();
+        assert_eq!(report.analysis_present, 1);
+        assert_eq!(calls.get(), 4, "one audio path and three analysis paths");
+    }
 
     /// A failed sync said only that the two databases disagree
     /// (#161); it has to say where.
