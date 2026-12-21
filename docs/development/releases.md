@@ -65,6 +65,34 @@ preserving the source-build hashes) and pushes `chore(nix): seed <version>` to
 `dev`, so the Nix package ships that release. That pin is the only way a Nix
 install updates: the built-in updater is unavailable under Nix (#177).
 
+## Dame fork releases
+
+This fork publishes its own macOS build to
+[its GitHub releases](https://github.com/musicbydame/rbxport-dame/releases), and
+its app updates from there instead of upstream's feed. From a clean checkout
+pushed to the `fork` remote:
+
+```sh
+node scripts/release-dame.mjs               # build, sign, publish
+node scripts/release-dame.mjs --build-only  # build and sign only
+```
+
+`scripts/install-dame-sync.sh` keeps the fork on upstream without anyone
+running that. Every hour, on mains power with rbxport closed, a checkout of its
+own (`~/Library/Application Support/rbxport-dame-sync`) looks for new commits on
+`chrisle/rbxport` `main`, merges them with the fork's changes, runs the frontend
+and Rust tests, builds, pushes to the fork's `main` and publishes. The app then
+updates itself. After a conflict, failed test or failed build it publishes
+nothing, shows a notification, and waits until either side has a new commit.
+To retry sooner, delete `.git/dame-sync-held` in that checkout. The log is
+`~/Library/Logs/com.musicbydame.rbxport-sync.log`.
+
+The signing key is `~/.tauri/rbxport-dame.key`. Back it up: installed copies
+accept only updates signed with it. When merging upstream, keep the fork's
+`plugins.updater` values in `src-tauri/tauri.conf.json`; the script stops if
+they are upstream's. Release versions exist only in the build, so leave the
+source version as upstream set it.
+
 ## Homebrew Cask
 
 The macOS installer step also validates the DMGs for the Homebrew Cask, which

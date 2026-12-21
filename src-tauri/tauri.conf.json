@@ -70,9 +70,9 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEM1NzM4N0E0RTUwMEE2RTMKUldUanBnRGxwSWR6eFgyT1A3NTV0SHRMU0JDVkpEeTY0MHhHc0x4RUpxNnNBQmdBZVpmUzJueVkK",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDUwMzQ3MEFGRTYzQjRFQkQKUldTOVRqdm1yM0EwVURHR2ZQNmZZdHZId3cyMVlNVmVBbzFwV2ozNzZBVHJVSUVwSEs3cFgvcloK",
       "endpoints": [
-        "https://github.com/musicbydame/rbxport/releases/latest/download/latest.json"
+        "https://github.com/musicbydame/rbxport-dame/releases/latest/download/latest.json"
       ],
       "windows": {
         "installMode": "quiet"
