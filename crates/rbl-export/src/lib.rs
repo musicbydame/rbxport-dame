@@ -1976,13 +1976,15 @@ fn export_cancellable_inner(
         let export_id = ids.get(index).copied().unwrap_or(0);
         let source = track.source_path.to_string_lossy().into_owned();
         let key = track_key(track.id, &source);
-        let prepared_audio::ReadyAudio { placement: prepared_audio::PreparedAudio { place, size, modified, absent, conversion, expected_absent },
-            in_place, adopted, retained_audio, moved, moved_copy_stamp, source_receipt_matches, copy_now, source_hash,
-            existing_audio_hash, unchanged, .. } = match audio? {
+        let ready = match audio? {
             prepared_audio::AudioPreparation::Missing => { report.skipped.push(track.title.clone()); continue; }
             prepared_audio::AudioPreparation::Failed(error) => { fail_track(&mut report, track, &error); left_out.insert(index); continue; }
             prepared_audio::AudioPreparation::Ready(ready) => ready,
         };
+        let wrote_audio = ready.writes_audio();
+        let prepared_audio::ReadyAudio { placement: prepared_audio::PreparedAudio { place, size, modified, absent, conversion, expected_absent },
+            in_place, adopted, retained_audio, moved, moved_copy_stamp, source_receipt_matches, copy_now, source_hash,
+            existing_audio_hash, unchanged, .. } = ready;
         let preserved = track.device.as_ref().is_some_and(|d| d.preserve);
         if absent { absent_audio.insert(path_key(&place.audio)); }
         let profile = conversion.map_or_else(String::new, rbl_audio::compatibility::Target::profile);
@@ -2413,6 +2415,7 @@ fn export_cancellable_inner(
             expected_media.push(verification::ExpectedMedia {
                 path: place.audio.trim_start_matches('/').to_owned(),
                 size: output_size,
+                read_back: (verify_all && (wrote_audio || moved.is_some())).then_some(audio_hash),
             });
         }
         for (extension, bytes) in analysis {
@@ -2424,7 +2427,8 @@ fn export_cancellable_inner(
                     .and_then(|g| g.outputs.get(&path)?.as_ref()).map(|r| r.size)
                     .ok_or_else(|| ExportError::Conflict(format!("Missing analysis receipt: {path}")))?
             } else { bytes.len() as u64 };
-            expected_media.push(verification::ExpectedMedia { path, size });
+            let read_back = (verify_all && !analysis_current).then(|| manifest::hash(bytes));
+            expected_media.push(verification::ExpectedMedia { path, size, read_back });
         }
         // Publication renames the staged copy into place, which keeps its
         // size and time, so the staged file's stamp is the published one's.

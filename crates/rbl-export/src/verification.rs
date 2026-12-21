@@ -62,6 +62,9 @@ pub fn verify_content(root: &Path) -> Result<VerifyReport> {
 pub(crate) struct ExpectedMedia {
     pub path: String,
     pub size: u64,
+    /// Full verification already scanned existing managed media before staging.
+    /// Check new and relocated files at their final paths while rollback is possible.
+    pub read_back: Option<u64>,
 }
 
 /// Never seal an incomplete publication as the baseline for the next sync.
@@ -84,6 +87,12 @@ pub(crate) fn verify_published_media(
             return Err(crate::ExportError::Conflict(format!(
                 "Published file missing or wrong size: {} (expected {} bytes)", media.path, media.size
             )));
+        }
+        if let Some(hash) = media.read_back {
+            let saved = crate::checked_under(root, &media.path)?;
+            if crate::file_hash(&saved)? != hash {
+                return Err(crate::ExportError::Conflict(format!("Published file content changed: {}", media.path)));
+            }
         }
     }
     Ok(())

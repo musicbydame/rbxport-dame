@@ -630,17 +630,21 @@ fn full_verification_compares_source_contents_as_well_as_usb_copies() {
 
 #[test]
 fn damaged_publication_restores_the_previous_library() {
-    for damage in ["short audio", "missing DAT"] {
+    for (damage, verify_all, first_sync) in [
+        ("short audio", false, false), ("missing DAT", false, false),
+        ("changed audio", true, false), ("changed DAT", true, false),
+        ("changed audio", true, true), ("changed DAT", true, true),
+    ] {
         let source = tempfile::tempdir().unwrap();
         let usb = common::stick();
         let root = usb.path();
         let tracks = [track(source.path(), 1), track(source.path(), 2)];
-        run(root, &tracks[..1], &playlists(vec![0]));
+        if !first_sync { run(root, &tracks[..1], &playlists(vec![0])); }
         let before = ["PIONEER/rekordbox/export.pdb", "PIONEER/rekordbox/exportLibrary.db",
-            "PIONEER/rbxport/manifest.json"].map(|path| (path, std::fs::read(root.join(path)).unwrap()));
+            "PIONEER/rbxport/manifest.json"].map(|path| (path, std::fs::read(root.join(path)).ok()));
         let mut damaged = false;
         let result = rbl_export::export_with_options(root, &tracks, &playlists(vec![0, 1]), &[],
-            &ExportOptions { sync: Some(&SyncSource { db_id: 123, ..Default::default() }), ..Default::default() },
+            &ExportOptions { verify_all, sync: Some(&SyncSource { db_id: 123, ..Default::default() }), ..Default::default() },
             &mut |progress| {
                 if progress.stage != "finalizing" { return; }
                 let manifest = Manifest::load(root).unwrap();
@@ -649,7 +653,13 @@ fn damaged_publication_restores_the_previous_library() {
                 let dat = root.join(added.anlz_dir.trim_start_matches('/')).join("ANLZ0000.DAT");
                 match damage {
                     "short audio" => std::fs::write(audio, b"short").unwrap(),
-                    _ => std::fs::remove_file(dat).unwrap(),
+                    "missing DAT" => std::fs::remove_file(dat).unwrap(),
+                    _ => {
+                        let file = if damage == "changed audio" { audio } else { dat };
+                        let mut bytes = std::fs::read(&file).unwrap();
+                        bytes[0] ^= 1;
+                        std::fs::write(file, bytes).unwrap();
+                    }
                 }
                 damaged = true;
             });
@@ -657,10 +667,10 @@ fn damaged_publication_restores_the_previous_library() {
         assert!(matches!(result, Err(rbl_export::ExportError::Publication(
             rbl_export::PublicationError::PreviousLibraryRestored(_)))), "{damage}: {result:?}");
         for (path, bytes) in before {
-            assert_eq!(std::fs::read(root.join(path)).unwrap(), bytes, "{path}");
+            assert_eq!(std::fs::read(root.join(path)).ok(), bytes, "{path}");
         }
         assert!(!rbl_export::recovery_pending(root));
-        assert!(rbl_export::verify(root).unwrap().is_ok());
+        if !first_sync { assert!(rbl_export::verify(root).unwrap().is_ok()); }
         assert!(run(root, &tracks, &playlists(vec![0, 1])).verified);
     }
 }

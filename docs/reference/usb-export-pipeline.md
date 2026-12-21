@@ -824,7 +824,12 @@ invalidates its cache entries and its input revision, so it is prepared and
 copied again. The shared cache is not used for the rest of the run. Before
 publication every source is hashed again; a change fails the run. Use it
 when an outside tool may have changed files while preserving size and
-timestamps.
+timestamps. During receipt sealing, all syncs compare published audio and
+analysis sizes against the planned output using the fresh USB receipts.
+A missing required file or size mismatch triggers rollback. With `verify_all`,
+newly written audio and analysis and relocated audio are also hashed at their
+final paths before the previous generation is retired. This includes a first
+export without a prior manifest. Shared XDJ-R1 files use their own digest check.
 
 ### `create_library_with_root`
 
