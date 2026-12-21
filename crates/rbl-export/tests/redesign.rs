@@ -627,3 +627,40 @@ fn full_verification_compares_source_contents_as_well_as_usb_copies() {
     let manifest = Manifest::load(usb.path()).unwrap();
     assert_eq!(std::fs::read(usb.path().join(manifest.tracks[0].audio.trim_start_matches('/'))).unwrap(), vec![99; 8192]);
 }
+
+#[test]
+fn damaged_publication_restores_the_previous_library() {
+    for damage in ["short audio", "missing DAT"] {
+        let source = tempfile::tempdir().unwrap();
+        let usb = common::stick();
+        let root = usb.path();
+        let tracks = [track(source.path(), 1), track(source.path(), 2)];
+        run(root, &tracks[..1], &playlists(vec![0]));
+        let before = ["PIONEER/rekordbox/export.pdb", "PIONEER/rekordbox/exportLibrary.db",
+            "PIONEER/rbxport/manifest.json"].map(|path| (path, std::fs::read(root.join(path)).unwrap()));
+        let mut damaged = false;
+        let result = rbl_export::export_with_options(root, &tracks, &playlists(vec![0, 1]), &[],
+            &ExportOptions { sync: Some(&SyncSource { db_id: 123, ..Default::default() }), ..Default::default() },
+            &mut |progress| {
+                if progress.stage != "finalizing" { return; }
+                let manifest = Manifest::load(root).unwrap();
+                let added = manifest.tracks.iter().find(|t| t.library_id == 2).unwrap();
+                let audio = root.join(added.audio.trim_start_matches('/'));
+                let dat = root.join(added.anlz_dir.trim_start_matches('/')).join("ANLZ0000.DAT");
+                match damage {
+                    "short audio" => std::fs::write(audio, b"short").unwrap(),
+                    _ => std::fs::remove_file(dat).unwrap(),
+                }
+                damaged = true;
+            });
+        assert!(damaged);
+        assert!(matches!(result, Err(rbl_export::ExportError::Publication(
+            rbl_export::PublicationError::PreviousLibraryRestored(_)))), "{damage}: {result:?}");
+        for (path, bytes) in before {
+            assert_eq!(std::fs::read(root.join(path)).unwrap(), bytes, "{path}");
+        }
+        assert!(!rbl_export::recovery_pending(root));
+        assert!(rbl_export::verify(root).unwrap().is_ok());
+        assert!(run(root, &tracks, &playlists(vec![0, 1])).verified);
+    }
+}

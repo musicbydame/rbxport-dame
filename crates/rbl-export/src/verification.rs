@@ -58,6 +58,37 @@ pub fn verify_content(root: &Path) -> Result<VerifyReport> {
     Ok(report)
 }
 
+/// Actual output bytes, independent of the collection's catalog file size.
+pub(crate) struct ExpectedMedia {
+    pub path: String,
+    pub size: u64,
+}
+
+/// Never seal an incomplete publication as the baseline for the next sync.
+/// Ordinary paths already have a fresh receipt. Nonzero rekordbox analysis
+/// slots are deliberately outside the manifest and need their own lookup.
+pub(crate) fn verify_published_media(
+    root: &Path,
+    expected: &[ExpectedMedia],
+    generation: &crate::incremental::Generation,
+) -> Result<()> {
+    for media in expected {
+        // R1 can replace the shared classic DAT. Its own digest is checked
+        // by verify_databases after publication.
+        if generation.r1_files.contains_key(&media.path) { continue; }
+        let size = match generation.outputs.get(&media.path) {
+            Some(revision) => revision.as_ref().map(|r| r.size),
+            None => crate::incremental::copy_revision_fresh(&crate::checked_under(root, &media.path)?)?.map(|r| r.size),
+        };
+        if size != Some(media.size) {
+            return Err(crate::ExportError::Conflict(format!(
+                "Published file missing or wrong size: {} (expected {} bytes)", media.path, media.size
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Read the two published databases back independently after an already
 /// verified staged generation has been committed. Asset semantics were
 /// checked before publication; this second pass proves that publication left

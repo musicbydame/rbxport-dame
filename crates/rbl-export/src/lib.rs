@@ -1930,6 +1930,7 @@ fn export_cancellable_inner(
     // Audio a carried track names that was already missing from the stick
     // before this export: the databases keep naming it, as they did.
     let mut absent_audio: BTreeSet<String> = BTreeSet::new();
+    let mut expected_media = Vec::with_capacity(tracks.len());
     let audio_plan = prepared_audio::batch(destination, tracks, &ids, layouts, &previous_in_place, previous.as_ref(), root_name,
         &in_place_paths, &adopted_paths, compatibility, cache, &source_contents_unchanged, &inspected_source_hashes,
         xdj_r1_support, cancelled, &mut |index, track| {
@@ -2408,6 +2409,23 @@ fn export_cancellable_inner(
         } else {
             copied_hash.get().map_or_else(|| file_hash_cancellable(&under(publication.stage(), &place.audio), cancelled), Ok)?
         };
+        if !absent {
+            expected_media.push(verification::ExpectedMedia {
+                path: place.audio.trim_start_matches('/').to_owned(),
+                size: output_size,
+            });
+        }
+        for (extension, bytes) in analysis {
+            let path = format!("{}/{}.{extension}", place.anlz_dir.trim_start_matches('/'), place.anlz_name);
+            // Reused analysis carries empty byte vectors. Its size was checked
+            // against the previous receipt when admitting the trusted path.
+            let size = if analysis_reused.is_some() {
+                previous.as_ref().and_then(|m| m.generation.as_ref())
+                    .and_then(|g| g.outputs.get(&path)?.as_ref()).map(|r| r.size)
+                    .ok_or_else(|| ExportError::Conflict(format!("Missing analysis receipt: {path}")))?
+            } else { bytes.len() as u64 };
+            expected_media.push(verification::ExpectedMedia { path, size });
+        }
         // Publication renames the staged copy into place, which keeps its
         // size and time, so the staged file's stamp is the published one's.
         let recorded_stamp = if in_place {
@@ -2944,6 +2962,7 @@ fn export_cancellable_inner(
             if let Some(g) = &mut manifest.generation {
                 if let Some(structure) = structure { g.structure = structure; }
                 g.outputs = incremental::output_revisions(destination, &manifest.tracks)?;
+                verification::verify_published_media(destination, &expected_media, g)?;
                 g.databases = incremental::databases(destination)?;
                 if let (Some(epoch), Some(rewrite)) = (&g.history_epoch, history_rewrite) {
                     let image = history_witness::CatalogImage::from_signatures(root_name, &g.databases);
