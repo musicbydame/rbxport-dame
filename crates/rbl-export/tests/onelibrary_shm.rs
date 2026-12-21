@@ -102,7 +102,8 @@ fn accepts_wal_reader(missing_shm: bool) {
     let wal_before = std::fs::read(sidecar(usb.path(), "-wal")).unwrap();
     let mut publishing = false;
     let report = sync(usb.path(), &tracks, "After", &mut |p| {
-        if p.stage == "publishing" {
+        // Later events count files already published, the database among them.
+        if p.stage == "publishing" && p.done == 0 {
             publishing = true;
             assert_eq!(std::fs::read(db(usb.path())).unwrap(), main_before);
             assert_eq!(

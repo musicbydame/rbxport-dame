@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
-  deckMenu, deleteKeyAction, deviceTrackMenu, deviceTreeMenu, enabled, entriesOf, MISSING_TRACK_MENU, MISSING_TRACK_TITLE,
+  deckMenu, deleteKeyAction, deviceTrackMenu, deviceTreeMenu, enabled, entriesOf, MISSING_TRACK_MENU, MISSING_TRACK_TITLE, missingTrackMenuFor,
   SEPARATOR, shortcutMenu, TRACK_MENU, trackMenuFor, treeMenu, type MenuContext, type MenuRow,
 } from "./contextMenus";
 
@@ -16,6 +16,14 @@ describe("MISSING_TRACK_MENU", () => {
       "Relocate",
       "Remove from Collection",
     ]);
+  });
+
+  it.each([
+    ["playlist", "removeFromPlaylist"], ["history", "removeFromHistory"], ["tagList", "removeFromTagList"],
+  ])("keeps the %s removal before Remove from Collection", (source, action) => {
+    const entries = entriesOf(missingTrackMenuFor(source));
+    expect(entries.map(entry => entry.action)).toEqual(["autoRelocate", "relocate", action, "removeFromCollection"]);
+    for (const entry of entries) expect(enabled(entry, { ...OPEN, readOnly: true })).toBe(false);
   });
 
   it("writes, so a read-only library greys all three", () => {
@@ -109,6 +117,7 @@ describe("treeMenu", () => {
     // #443: rekordbox's Playlists heading has Sort Items too, once there is
     // something under it (showTreeViewPopupMenu @0x10011b3cc).
     expect(entriesOf(treeMenu("collection")).map((e) => e.label)).toEqual([
+      "Export Playlist",
       "Create New Playlist",
       "Create New Intelligent Playlist",
       "Create New Folder",
@@ -120,6 +129,12 @@ describe("treeMenu", () => {
       "Create New Folder",
     ]);
     expect(treeMenu("collection", [], false).at(-1)).not.toBe(SEPARATOR);
+  });
+
+  it("lists the connected devices under Export Playlist on the Playlists heading", () => {
+    const row = entriesOf(treeMenu("collection", [{ id: "E:/", name: "USB" }])).find((e) => e.label === "Export Playlist");
+    expect(row).toMatchObject({ submenu: true, items: [{ label: "USB", action: "exportTo:E:/" }] });
+    expect(entriesOf(treeMenu("collection")).find((e) => e.label === "Export Playlist")).not.toHaveProperty("items");
   });
 
   it("leaves Sort Items out of an empty folder's menu rather than greying it", () => {

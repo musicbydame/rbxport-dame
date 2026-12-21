@@ -52,7 +52,7 @@ fn main() {
     let mut exact = [0_u32; 2]; // audio→user, wave→user, audio→phrase, wave→phrase
     let mut intro_off: Vec<(f64, String)> = Vec::new(); // Intro cue minus first sound, in beats
     for (id, title, folder, analysis, length, bpm) in rows {
-        let dat = rbl_anlz::resolve(&share, &analysis);
+        let Ok(dat) = rbl_anlz::resolve(&share, &analysis) else { println!("{title}: unsafe analysis path\n"); continue };
         let Ok(anlz) = rbl_anlz::Anlz::read(&dat) else { println!("{title}: no ANLZ\n"); continue };
         let Some(grid) = anlz.beat_grid() else { println!("{title}: no grid\n"); continue };
         let beats: Vec<ArrangementBeat> = grid.iter().map(|b| ArrangementBeat { beat_number: b.beat_number, time_ms: b.time_ms }).collect();

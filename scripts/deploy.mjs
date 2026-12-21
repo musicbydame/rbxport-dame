@@ -1,19 +1,12 @@
 #!/usr/bin/env node
 
 /**
- * Fetches Git refs, verifies a clean, pushed dev tip descended from main,
- * and dispatches the GitHub Release workflow through gh; it does not build locally.
- * Run: pnpm deploy [--notes-instructions TEXT]. Requires authenticated gh and
- * remote access. Optional SKIP_TESTS=true and SKIP_VERSION_BUMP=true control
- * workflow inputs. Unless the version bump is skipped, Codex curates the release
- * notes (TEXT, or RELEASE_NOTES_INSTRUCTIONS, is appended to its prompt) and the
- * result is pushed as a git note on the source commit for the workflow to read;
- * a dispatch input would be dropped while main does not declare it.
+ * Verify a clean, pushed dev tip and start the release workflow in Hatchet.
  */
 import { spawnSync } from "node:child_process";
-import { curateReleaseNotes } from "./curate-release-notes.mjs";
-
-const NOTES_REF = "release-notes";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 function notesInstructions(argv) {
   const index = argv.indexOf("--notes-instructions");
@@ -51,21 +44,24 @@ function requireCondition(condition, message) {
 function usage() {
   return `Usage: npm run deploy [-- --notes-instructions "TEXT"]
 
-Dispatches the Release workflow from the exact clean, pushed dev tip.
+Starts the rbxport-release workflow in Hatchet from the exact clean, pushed dev tip.
 
 Options:
+  --build-only               Build and sign the installers, then stop. Publishes
+                             nothing and changes no branch or tag
   --notes-instructions TEXT  Extra instructions for the release-notes curator,
                              for this release only (or RELEASE_NOTES_INSTRUCTIONS)
 
 Environment:
-  SKIP_TESTS=true          Skip release validation tests
+  HATCHET_PROFILE          Hatchet CLI profile to use (default: development)
   SKIP_VERSION_BUMP=true   Reuse the current version`;
 }
 
 function deploy() {
   const instructions = notesInstructions(process.argv.slice(2));
-  const skipTests = setting("SKIP_TESTS");
+  requireCondition(setting("SKIP_TESTS") !== "true", "Full validation is required before fast-forwarding main.");
   const skipVersionBump = setting("SKIP_VERSION_BUMP");
+  const buildOnly = process.argv.includes("--build-only");
 
   command("git", ["fetch", "origin", "dev", "main", "--tags"]);
   requireCondition(command("git", ["branch", "--show-current"], true) === "dev", "npm run deploy must run from dev");
@@ -79,29 +75,23 @@ function deploy() {
   if (ancestry.error) throw ancestry.error;
   requireCondition(ancestry.status === 0, "main is not an ancestor of dev");
 
-  if (skipVersionBump !== "true") {
-    const previous = command("git", ["tag", "--merged", "HEAD", "--list", "v*", "--sort=-version:refname"], true)
-      .split("\n").find(Boolean);
-    requireCondition(previous, "no previous release tag found");
-    console.log(`Asking Codex to curate release notes for ${previous}..${head.slice(0, 7)}.`);
-    const curated = JSON.stringify(curateReleaseNotes({ previous, source: head, instructions }));
-    // Sync the shared notes ref first so the push stays a fast-forward.
-    spawnSync("git", ["fetch", "origin", `+refs/notes/${NOTES_REF}:refs/notes/${NOTES_REF}`], { stdio: "ignore" });
-    command("git", ["notes", "--ref", NOTES_REF, "add", "-f", "-m", curated, head]);
-    command("git", ["push", "origin", `refs/notes/${NOTES_REF}`]);
-  } else if (instructions) {
-    throw new Error("--notes-instructions cannot be used with SKIP_VERSION_BUMP=true");
-  }
+  requireCondition(!instructions || (skipVersionBump !== "true" && !buildOnly),
+    "--notes-instructions needs a new version, so it cannot be used with SKIP_VERSION_BUMP=true or --build-only");
 
-  const workflowArguments = [
-    "workflow", "run", "Release",
-    "--repo", "chrisle/rbxport",
-    "--ref", "dev",
-    "-f", `skip_tests=${skipTests}`,
-    "-f", `skip_version_bump=${skipVersionBump}`,
-  ];
-  command("gh", workflowArguments);
-  console.log(`Release workflow dispatched from ${head.slice(0, 7)}.`);
+  const input = { publish: !buildOnly, expectedDevSha: head, skipVersionBump: skipVersionBump === "true" };
+  if (instructions) input.notesInstructions = instructions;
+  const directory = mkdtempSync(join(tmpdir(), "rbxport-deploy-"));
+  try {
+    const file = join(directory, "input.json");
+    writeFileSync(file, JSON.stringify(input));
+    const started = command("hatchet", [
+      "trigger", "manual", "--workflow", "rbxport-release", "--json", file,
+      "--profile", process.env.HATCHET_PROFILE || "development", "--output", "json",
+    ], true);
+    console.log(`${buildOnly ? "Build-only run" : "Release"} started from ${head.slice(0, 7)}: ${JSON.parse(started).runId}`);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 }
 
 if (process.argv.includes("--help") || process.argv.includes("-h")) {

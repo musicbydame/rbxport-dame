@@ -16,9 +16,12 @@ Commands in these guides run from the repository root unless stated otherwise.
 | [Contributing](../CONTRIBUTING.md) | Reporting an issue or preparing a change for review. |
 | [Debugging](development/debugging.md) | Diagnosing failures and managing local output. |
 | [Releases](development/releases.md) | Understanding versions, CI, and release operations. |
+| [Homebrew packaging](development/homebrew.md) | Generating, verifying and submitting the macOS cask. |
 | [Sentry](development/sentry.md) | Configuring crash reporting for a build. |
 
 ## Using the app
+
+[Find missing tracks](user/missing-files.md) explains how to reconnect moved music, set search folders and repair a batch.
 
 - [Track analysis settings](user/analysis-settings.md): choosing stages and queuing a batch.
 - [USB export](user/usb-export.md): compatibility conversion and playlist cleanup.
@@ -26,6 +29,8 @@ Commands in these guides run from the repository root unless stated otherwise.
 - [Waveform scrubbing](user/waveform-scrubbing.md): drag behavior and its audio filter.
 - [AppleScript](user/applescript.md): macOS automation, objects, commands, and examples.
 - [Linux](user/linux.md): starting a library from scratch without rekordbox, importing, and exporting to a USB stick.
+- [Homebrew](user/homebrew.md): installing and removing RBXport on macOS with a cask.
+- [APT repository](user/apt.md): installing and updating the Debian/Ubuntu package with `apt`.
 - [Nix](user/nix.md): installing, running, developing, and removing the flake.
 - [FAQ](user/faq.md): what RBXport is for, and why DJ controllers are not registered or mapped.
 
@@ -36,12 +41,14 @@ Commands in these guides run from the repository root unless stated otherwise.
 - [USB export pipeline](reference/usb-export-pipeline.md): how an export and selective sync run from the Sync Manager to the stick, their safety checks and recovery, what has been validated, and where to change it.
 - [Library backups](reference/backups.md): how backups are created and restored, and why.
 - [Keyboard commands](reference/shortcut-commands.md): how a key, a menu item and a button run one shared command, and the audit of every bound action against rekordbox's menu bar.
-- [Auto Relocate search folders](reference/auto-relocate-search-folders.md): rekordbox's Auto Relocate search-folder preferences compared with rbxport, and the gaps (research for #487).
+- [Auto Relocate search folders](reference/auto-relocate-search-folders.md) compares the search settings and behavior with rekordbox.
 - [Library Undo coverage](reference/library-undo.md): which library actions Edit › Undo reverses, which are permanent or external, and the follow-up tickets.
 - [LINK behavior and hardware coverage](reference/link-testing.md): device dialects, behavior catalog, and physical checks.
 - [Analysis crate](../crates/rbl-analysis/README.md): algorithm reading path and evaluation tools.
 - [Waveform calibration](reference/waveform-analysis.md): measured overview behavior and its limits.
+- [Audio timeline](reference/audio-timeline.md): where decoded audio starts and ends for MP3 and AAC `.m4a`, and what is not known.
 - [Waveform hover destinations](reference/waveform-hover.md): independent seek feedback and unchanged detail-waveform gestures.
+- [Layout switches and the hidden deck](reference/layout-hidden-decks.md): what rekordbox does to the deck a layout hides, the static evidence, and the pause RBXport copies (#548).
 - [Playback crate](../crates/rbl-deck/README.md): thread model, code map, and test workflow.
 - [Playback test fixtures](../crates/rbl-deck/tests/fixtures/README.md): generated audio and regeneration.
 - [Licensing](../LICENSING.md): bundled library terms.

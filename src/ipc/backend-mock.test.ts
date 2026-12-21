@@ -100,6 +100,20 @@ describe("related playlists", () => {
       .toEqual(expect.arrayContaining(["Alpha", "Beta"]));
   });
 
+  it("lists the history sessions that played a track, marked as history under their month", async () => {
+    const backend = createMockBackend({ trackCount: 20 });
+    const sessions = (await backend.trackHistories("100000"));
+    expect(sessions.length).toBeGreaterThan(0);
+    const leaves = (await backend.playlistTree()).filter((node) => node.kind === "history" && node.depth === 3).map((node) => node.id);
+    for (const session of sessions) {
+      expect(session.kind).toBe("history");
+      expect(session.path).toBe("2026 / September");
+      expect(leaves).toContain(session.id);
+    }
+    // The playlist lookup is unchanged: no session leaks into it.
+    expect((await backend.trackPlaylists("100000")).some((p) => p.kind === "history")).toBe(false);
+  });
+
   it("leaves a playlist out once the track has been taken off it", async () => {
     const backend = createMockBackend({ trackCount: 20 });
     const track = "100000";
@@ -211,6 +225,35 @@ describe("mock edits", () => {
     await backend.edits.createPlaylist("Middle", folder.id, 2);
     const names = (await backend.playlistTree()).filter((n) => n.depth === folder.depth + 1 && ["A", "B", "First", "Middle"].includes(n.name)).map((n) => n.name);
     expect(names).toEqual(["First", "A", "Middle", "B"]);
+  });
+
+  it("creates a folder and an intelligent playlist at the given place, and undo/redo keep it (#513)", async () => {
+    const backend = createMockBackend({ trackCount: 20 });
+    await backend.edits.createFolder("Sets", TREE_ROOT);
+    const folder = (await backend.playlistTree()).find((n) => n.name === "Sets")!;
+    await backend.edits.createPlaylist("A", folder.id);
+    await backend.edits.createPlaylist("B", folder.id);
+    const order = async () =>
+      (await backend.playlistTree()).filter((n) => n.depth === folder.depth + 1 && ["A", "B", "F", "S"].includes(n.name)).map((n) => n.name);
+    await backend.edits.createFolder("F", folder.id, 1);
+    await backend.edits.createSmartPlaylist("S", folder.id, { logic: "all", conditions: [] }, 2);
+    expect(await order()).toEqual(["A", "F", "S", "B"]);
+    await backend.edits.undoEdit();
+    expect(await order()).toEqual(["A", "F", "B"]);
+    await backend.edits.undoEdit();
+    expect(await order()).toEqual(["A", "B"]);
+    await backend.edits.redoEdit();
+    await backend.edits.redoEdit();
+    expect(await order()).toEqual(["A", "F", "S", "B"]);
+    // No index: last.
+    await backend.edits.createFolder("Z", folder.id);
+    const tree = await backend.playlistTree();
+    const start = tree.findIndex((n) => n.id === folder.id);
+    const kids: string[] = [];
+    for (let i = start + 1; i < tree.length && tree[i]!.depth > folder.depth; i += 1) {
+      if (tree[i]!.depth === folder.depth + 1) kids.push(tree[i]!.name);
+    }
+    expect(kids).toEqual(["A", "F", "S", "B", "Z"]);
   });
 
   it("undoes and redoes a folder deletion with its subtree", async () => {
@@ -702,8 +745,8 @@ describe("mock Relocate Undo (#502)", () => {
     expect(missing.length).toBe(4);
     const [first = "", ...rest] = missing;
 
-    expect(await backend.relocateTrack(first, "/Users/mock/Music/Moved/a.mp3")).toBe(true);
-    expect(await backend.relocateByLocation(rest, "/old", "/new")).toBe(3);
+    expect(await backend.relocateTrack(first, "/Users/mock/Music/Moved/a.mp3")).toMatchObject({ relocated: 1 });
+    expect(await backend.relocateByLocation(rest, "/old", "/new")).toMatchObject({ relocated: 3 });
     expect(await missingIds(backend)).toEqual([]);
 
     const undone = await backend.edits.undoEdit();
@@ -715,10 +758,29 @@ describe("mock Relocate Undo (#502)", () => {
     expect(await missingIds(backend)).toEqual(rest);
   });
 
+  it("holds the displayed rows until a rescan and deletes only confirmed, still-missing IDs", async () => {
+    const hooks = {} as { __setFileMissing: (id: string, missing: boolean) => void };
+    vi.stubGlobal("window", hooks);
+    const backend = createMockBackend({ trackCount: 20, missingEvery: 5, writable: true });
+    const { snapshot } = await backend.missingTracks(0, 1, true);
+    hooks.__setFileMissing("100000", true);
+    hooks.__setFileMissing("100006", false);
+    const next = await backend.missingTracks(1, 1, false, undefined, snapshot);
+    expect(next.tracks[0]?.id).toBe("100006");
+    expect(await backend.removeMissingTracks(null, snapshot)).toBe(3);
+    expect((await backend.librarySummary()).trackCount).toBe(17);
+    expect(await missingIds(backend)).toEqual(["100000"]);
+    await expect(backend.removeMissingTracks(null, snapshot)).rejects.toThrow(/changed/);
+    await backend.edits.undoEdit();
+    expect((await backend.librarySummary()).trackCount).toBe(20);
+    expect(await missingIds(backend)).toEqual(["100000", "100001", "100011", "100016"]);
+  });
+
   it("undoes an Auto Relocate run as one step", async () => {
     const backend = backendWithMissing();
-    const missing = await missingIds(backend);
-    const report = await backend.autoRelocate({ folders: ["/x"], music: false, video: false, desktop: false }, null);
+    const page = await backend.missingTracks(0, 100, true);
+    const missing = page.tracks.map((track) => track.id);
+    const report = await backend.autoRelocate({ folders: ["/x"], music: false, video: false, desktop: false }, null, page.snapshot);
     expect(report.relocated).toBe(2);
     const history = await backend.edits.undoEdit();
     expect(history).toMatchObject({ canUndo: false, redoLabel: "Relocate" });
@@ -759,4 +821,35 @@ it("keeps explicit jog mode separate from image source, copy and deletion", asyn
   expect(await backend.jogImage(device.path, device.volumeId, "read")).toEqual({ mode: "custom", image: null });
   expect((await backend.jogImage(null, null, "read")).image).toBe(source.image);
   await expect(backend.jogImage(device.path, "replaced", "custom")).rejects.toThrow("no longer connected");
+});
+
+describe("track colour names", () => {
+  it("renames a colour, filters by id across it, and seeds a fresh stick with the names", async () => {
+    const backend = createMockBackend({ trackCount: 200 });
+    const spec = { source: { kind: "collection" as const }, sort: "trackNo" as const, descending: false, query: "" };
+    const aqua = async () => {
+      const view = await backend.openView({ ...spec, filter: { colors: [6] } });
+      return (await backend.fetchRows(view.viewId, 0, view.len)).map((row) => row.id);
+    };
+    const before = await aqua();
+    expect(before.length).toBeGreaterThan(0);
+    await backend.edits.setColorName(6, " Peak ");
+    expect((await backend.colorNames())[5]).toBe("Peak");
+    // The filter picks by id, so a rename keeps what it finds.
+    expect(await aqua()).toEqual(before);
+
+    await backend.edits.createPlaylist("Colours", TREE_ROOT);
+    const playlist = (await backend.playlistTree()).find((n) => n.name === "Colours")!.id;
+    await backend.edits.addTracksToPlaylist(playlist, ["100000"]);
+    const destination = (await backend.listDevices()).find((d) => !d.export)!.path;
+    await backend.exportPlaylist(playlist, destination, undefined, false);
+    expect((await backend.deviceSettings(destination)).colors[5]).toEqual({ id: 6, name: "Peak" });
+
+    // The stick keeps its own after that; the library's empty name is the stock one.
+    await backend.edits.setColorName(6, "");
+    expect((await backend.colorNames())[5]).toBe("Aqua");
+    await backend.exportPlaylist(playlist, destination, undefined, false);
+    expect((await backend.deviceSettings(destination)).colors[5]?.name).toBe("Peak");
+    await expect(backend.edits.setColorName(9, "X")).rejects.toThrow();
+  });
 });

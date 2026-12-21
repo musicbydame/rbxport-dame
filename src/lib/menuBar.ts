@@ -28,10 +28,15 @@ export interface ListMenuState {
    * fetched has fewer, and what is not known is taken to be present.
    */
   rows: readonly { missing?: boolean }[];
+  /** Includes rows outside the cache, once their status has been checked. */
+  missingState?: "none" | "some" | "all" | null;
+  readOnly?: boolean;
   /** Some of the selection is files on disk that are not in the collection. */
   loose: boolean;
   /** Authoritative selected master-row lock state; absent while pending. */
   anyAnalysisLocked?: boolean;
+  /** Authoritative: some selected master row is not analysis-locked; absent while pending. */
+  anyAnalysisUnlocked?: boolean;
   playlists?: readonly MenuTarget[] | undefined;
   devices?: readonly MenuTarget[] | undefined;
   busy?: boolean | undefined;
@@ -42,6 +47,8 @@ export interface TreeMenuState {
   kind: TreeNode["kind"] | null;
   /** Whether the selected folder or Playlists heading has a child row. */
   hasChildren: boolean;
+  /** The selected node is a History session rather than a year or month. */
+  historySession?: boolean | undefined;
   devices?: readonly MenuTarget[] | undefined;
   busy?: boolean | undefined;
 }
@@ -54,8 +61,6 @@ export interface MenuBarItem {
   owner: "list" | "tree";
   /** Writes the library: refused, with the reason, while it is read-only. */
   writes: boolean;
-  /** App owns this command without a browser-side scope. */
-  scope?: "global";
   target?: string;
   browserSide?: BrowserSide;
 }
@@ -72,7 +77,7 @@ export const MENU_BAR_ITEMS: readonly MenuBarItem[] = [
   { id: "export-track", action: "exportTrack", owner: "list", writes: false },
   { id: "export-playlist", action: "exportPlaylist", owner: "tree", writes: false },
   { id: "show-in-finder", action: "showInFinder", owner: "list", writes: false },
-  { id: "sort-items", action: "sortItems", owner: "tree", writes: true, scope: "global" },
+  { id: "sort-items", action: "sortItems", owner: "tree", writes: true },
   { id: "renumber-track-order", action: "renumberTrackOrder", owner: "list", writes: true },
 ];
 
@@ -111,6 +116,11 @@ const CREATE_NODES: ReadonlySet<TreeNode["kind"]> = new Set([
   "allTracks", "collection", "folder", "playlist", "smartPlaylist",
 ]);
 
+/** The tree nodes whose displayed list Export a playlist to a file writes. */
+export function exportsToFile(kind: TreeNode["kind"] | null): boolean {
+  return kind === "playlist" || kind === "smartPlaylist" || kind === "folder" || kind === "collection";
+}
+
 export interface MenuBarInput {
   focus: BrowserFocus;
   lists: Partial<Record<BrowserSide, ListMenuState>>;
@@ -135,14 +145,16 @@ export function menuBarEnabled({ focus, lists, trees, has }: MenuBarInput): Reco
   const tree = focus !== null ? trees[side] : undefined;
   const live = (id: string, rule: boolean) => {
     const item = menuBarItem(id);
-    out[id] = rule && (item === null || has(item.action, item.scope === "global" ? undefined : side));
+    out[id] = rule && (item === null || has(item.action, side));
   };
 
   const n = list?.selected ?? 0;
   const rows = list?.rows ?? [];
   const onStick = list?.source === "device";
-  const anyMissing = rows.some((row) => row.missing === true);
-  const anyPresent = rows.length < n || rows.some((row) => row.missing !== true);
+  const anyMissing = list?.missingState === undefined
+    ? rows.some((row) => row.missing === true)
+    : list.missingState === "some" || list.missingState === "all";
+  const anyPresent = list?.missingState !== "all" && (rows.length < n || rows.some((row) => row.missing !== true));
   const library = list !== undefined && LIBRARY_LISTS.has(list.source);
   const tracks = list !== undefined && n > 0 && !onStick && !list.loose;
   live("add-to-playlist", n > 0 && anyPresent && !list?.busy && (list?.playlists?.length ?? 0) > 0);
@@ -151,11 +163,17 @@ export function menuBarEnabled({ focus, lists, trees, has }: MenuBarInput): Reco
   // Import To Collection, 0x400f: a selection in a browse of files outside
   // the collection. rbxport imports the loose files of the selection.
   live("import-to-collection", list !== undefined && n > 0 && list.loose);
-  // Analyze Track, 0x4000: a selected track that is not missing.
-  live("analyze-track", tracks && anyPresent);
+  // Analyze Track 0x4000 and Analysis Lock On 0x4012 share one predicate: a
+  // selected track that is not missing AND some selected row that is not
+  // analysis-locked, so both grey when every row is locked [OBS static:
+  // ListViewer::isActiveCommand 0x1003dc540, loop 0x1003dccd8..0x1003dce10,
+  // RowDataTrack::isAnalysisEnabled 0x100ce3f00]. Explorer keeps the folder
+  // fallback it has for Lock Off, where the lock state is not read.
+  const anyUnlocked = list?.source === "folder" || list?.anyAnalysisUnlocked === true;
+  live("analyze-track", tracks && anyPresent && anyUnlocked);
   // Analysis Lock Off needs a locked master row. Explorer preserves its
   // independently established folder-browse fallback (stock 0x4013).
-  live("analysis-lock-on", tracks && anyPresent);
+  live("analysis-lock-on", tracks && anyPresent && anyUnlocked);
   live("analysis-lock-off", tracks && (list.source === "folder" || list.anyAnalysisLocked === true));
   out["analysis-lock"] = out["analysis-lock-on"] === true || out["analysis-lock-off"] === true;
   // Reload Tag, 0x4003: a present file, not in a history or the Tag List.
@@ -165,11 +183,15 @@ export function menuBarEnabled({ focus, lists, trees, has }: MenuBarInput): Reco
   // Show in Finder, 0x400d: exactly one row, whose file is there.
   live("show-in-finder", list !== undefined && !onStick && n === 1 && rows.length === 1 && rows[0]?.missing !== true);
   // Auto Relocate 0x4014 and Relocate 0x400e: any selected row missing.
-  live("auto-relocate", tracks && anyMissing);
-  live("relocate", tracks && anyMissing);
+  live("auto-relocate", tracks && anyMissing && !list.readOnly);
+  live("relocate", tracks && anyMissing && !list.readOnly);
 
   const kind = tree?.kind ?? null;
-  live("export-playlist", (kind === "playlist" || kind === "smartPlaylist" || kind === "folder") && (tree?.devices?.length ?? 0) > 0);
+  // The Playlists heading exports what is under it, so it needs something there.
+  // A history list too, with a device connected [OBS static, rekordbox
+  // 7.2.19 `TreeViewer::isActiveCommand` @0x10155c434]; a year or month holds
+  // no tracks and stays greyed.
+  live("export-playlist", (kind === "playlist" || kind === "smartPlaylist" || kind === "folder" || (kind === "collection" && tree?.hasChildren === true) || (kind === "history" && tree?.historySession === true)) && (tree?.devices?.length ?? 0) > 0);
   live("import-playlist", kind === "devicePlaylist" && !tree?.busy);
   // Create New Playlist / Intelligent Playlist / Folder, 0x500a-0x500c: the
   // Collection or anything in the Playlists tree.
@@ -177,21 +199,23 @@ export function menuBarEnabled({ focus, lists, trees, has }: MenuBarInput): Reco
   live("create-playlist", create);
   live("create-intelligent-playlist", create);
   live("create-folder", create);
-  // Delete Playlist, 0x5004: a playlist, an intelligent playlist or a
-  // folder. rekordbox also offers it on the Playlists heading; what it does
-  // there is not known, so it is greyed here.
-  live("delete-playlist", kind === "folder" || kind === "playlist" || kind === "smartPlaylist");
+  // The local Playlists heading confirms deletion of its captured children.
+  live("delete-playlist", kind === "folder" || kind === "playlist" || kind === "smartPlaylist" ||
+    (kind === "collection" && tree?.hasChildren === true));
   // Sort Items, 0x500d: the selected folder or Playlists heading with
   // children, as the tree context menu offers it. The shared command owns
   // the search refusal for every entry point.
-  live("sort-items", side === "main" && (kind === "folder" || kind === "collection") && tree?.hasChildren === true);
+  live("sort-items", (kind === "folder" || kind === "collection") && tree?.hasChildren === true);
   // Renumber Track Order, 0x500e: a playlist that is not intelligent, whose
   // list is the one that renumbers.
   live("renumber-track-order", kind === "playlist");
-  // Export a playlist to a file, 0x5005/0x5006: a playlist. rekordbox also
-  // offers it on a folder and the heading; what it writes then is not known.
-  live("export-playlist-txt", kind === "playlist" || kind === "smartPlaylist");
-  live("export-playlist-m3u8", kind === "playlist" || kind === "smartPlaylist");
+  // Export a playlist to a file, 0x5005/0x5006: any node that shows a list
+  // of the Playlists tree, the folder and the Playlists heading included,
+  // with or without children [OBS static: `TreeViewer::isActiveCommand`
+  // @0x10155c434 enables both on `isPlayList`, kind 2]. History and device
+  // nodes stay greyed: the menu never enables them.
+  live("export-playlist-txt", exportsToFile(kind));
+  live("export-playlist-m3u8", exportsToFile(kind));
   out["export-playlist-file"] = out["export-playlist-txt"] === true || out["export-playlist-m3u8"] === true;
   return out;
 }
@@ -242,7 +266,8 @@ function changed(): void {
 function sameList(a: ListMenuState | undefined, b: ListMenuState | undefined): boolean {
   if (a === undefined || b === undefined) return a === b;
   return a.source === b.source && a.selected === b.selected && a.loose === b.loose &&
-    a.anyAnalysisLocked === b.anyAnalysisLocked &&
+    a.missingState === b.missingState && a.readOnly === b.readOnly &&
+    a.anyAnalysisLocked === b.anyAnalysisLocked && a.anyAnalysisUnlocked === b.anyAnalysisUnlocked &&
     a.playlists === b.playlists && a.devices === b.devices && a.busy === b.busy &&
     a.rows.length === b.rows.length && a.rows.every((row, i) => row.missing === b.rows[i]?.missing);
 }
@@ -259,7 +284,7 @@ export function publishListMenuState(side: BrowserSide, state: ListMenuState | n
 /** A tree's report; null when it goes away. */
 export function publishTreeMenuState(side: BrowserSide, state: TreeMenuState | null): void {
   const next = state ?? undefined;
-  if (trees[side]?.kind === next?.kind && trees[side]?.hasChildren === next?.hasChildren &&
+  if (trees[side]?.kind === next?.kind && trees[side]?.hasChildren === next?.hasChildren && trees[side]?.historySession === next?.historySession &&
     trees[side]?.devices === next?.devices && trees[side]?.busy === next?.busy &&
     (trees[side] === undefined) === (next === undefined)) return;
   if (next === undefined) delete trees[side];

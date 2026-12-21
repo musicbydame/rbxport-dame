@@ -19,7 +19,7 @@
 //!
 //! 1. The file the track's `rb_file_id` names on the volume its old path was
 //!    on ([`by_file_id`]): a file moved anywhere on the same drive keeps that
-//!    number, so it is found wherever it went. macOS only, APFS and HFS+.
+//!    number, so it is found wherever it went. macOS and Windows.
 //! 2. Otherwise the track's `FileNameL`, matched exactly, in the folders
 //!    below, each walked through every subfolder ([`Walks`]); the first
 //!    folder holding a file of that name ends the search, its first such file
@@ -37,7 +37,8 @@
 //! ([`relocate_by_location`]): once one file has been chosen, the rest can
 //! be looked for "using the location of this track".
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -46,25 +47,80 @@ use tauri::{Manager, State};
 
 use rbl_index::Library;
 
-use crate::commands::{announce_history, blocking, permanent_edit, reload, write_error, MAX_ROWS, RELOCATE_LABEL};
+use crate::commands::{announce_history, blocking, recorded_edit, write_error, MAX_ROWS, RELOCATE_LABEL};
 use crate::dto::{MissingTrackDto, MissingTracksDto};
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, ErrorKind};
 use crate::commands::Touched;
 use crate::state::{AppState, LibraryEdit};
 
-/// Whether a track's file is gone: it has a path and nothing is there.
-///
-/// An empty path is a track that never had a file, not one that lost it.
-pub fn is_missing(path: &str) -> bool {
-    // perf-ok: one `stat` per row drawn, which is what rekordbox's own
-    // browser does; whole-library scans run under `blocking`.
-    !path.is_empty() && !Path::new(path).exists()
+#[cfg(test)]
+mod scan_tests;
+#[cfg(test)]
+mod repair_tests;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileState {
+    Present,
+    Missing,
+    /// A migrated or disconnected drive may be relocated, but its
+    /// absence alone never authorizes deleting a collection record.
+    Offline,
+    /// A failed metadata probe (including permission denied) is inconclusive.
+    Unknown,
 }
 
-/// Whether a file the library points at is gone.
+/// [OBS 7.2.11 macOS arm64] `getMissingTrack` @0x101a04874 skips streaming
+/// protocols and tests `File::existsAsFile`. Require an absolute local path
+/// before probing, including an imported Windows drive on a Mac and vice versa.
+fn file_state(path: &Path) -> FileState {
+    let Some(raw) = path.to_str() else { return FileState::Unknown };
+    let drive = windows_drive_of(raw).filter(|_| matches!(raw.as_bytes().get(2), Some(b'/' | b'\\')));
+    let unc = raw.starts_with(r"\\") || raw.starts_with("//");
+    if !raw.starts_with('/') && drive.is_none() && !unc {
+        return FileState::Unknown;
+    }
+    // A POSIX path on Windows is relative to the current drive. A miss
+    // there says nothing about the original volume on the other machine.
+    if (!cfg!(windows) && (drive.is_some() || unc))
+        || (cfg!(windows) && raw.starts_with('/') && !unc)
+    {
+        return FileState::Offline;
+    }
+    // perf-ok: stat only, never open the media or hydrate a cloud placeholder.
+    match path.metadata() {
+        Ok(meta) if meta.is_file() => FileState::Present,
+        Ok(_) => FileState::Missing,
+        Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
+            // [ASSUME] A missing /Volumes/<name> or drive root is a
+            // disconnected volume. Such a track can still be moved.
+            let volume = raw.get(.."/Volumes/".len())
+                .filter(|prefix| prefix.eq_ignore_ascii_case("/Volumes/"))
+                .and_then(|prefix| raw[prefix.len()..].split('/').next());
+            if volume.is_some_and(|name| !Path::new("/Volumes").join(name).is_dir())
+                || drive.is_some_and(|letter| !Path::new(&windows_volume_root(letter)).is_dir())
+                || unc
+            {
+                FileState::Offline
+            } else {
+                FileState::Missing
+            }
+        }
+        Err(_) => FileState::Unknown,
+    }
+}
+
+pub fn is_missing(path: &str) -> bool {
+    is_missing_path(Path::new(path))
+}
+
+/// Whether the file is absent, including a disconnected media volume.
 pub fn is_missing_path(path: &Path) -> bool {
-    // perf-ok: one `stat`, as rekordbox's own load does before it opens.
-    !path.as_os_str().is_empty() && !path.exists()
+    matches!(file_state(path), FileState::Missing | FileState::Offline)
+}
+
+/// Common check for the browser, manual picker, Auto and Delete.
+pub(crate) fn row_missing(library: &Library, row: u32) -> bool {
+    library.expects_local_file(row) && is_missing(&library.effective_path(row))
 }
 
 /// Whether a track's file is gone, looked at now; `None` for an id the
@@ -83,7 +139,7 @@ pub fn is_missing_path(path: &Path) -> bool {
 /// browser asks this then, since the rows it holds were read when their page
 /// was fetched.
 fn track_missing_in(library: &Library, track: &str) -> Option<bool> {
-    library.row_of(track).map(|row| is_missing(library.folder_path.get(row as usize)))
+    library.row_of(track).map(|row| row_missing(library, row))
 }
 
 /// See [`track_missing_in`].
@@ -101,48 +157,64 @@ pub const LOAD_MISSING_FILE: &str = "Load error. The file could not be found.";
 /// The rows of every missing track, in the index's order.
 fn scan(library: &Library) -> Vec<u32> {
     (0..library.len())
-        .filter(|&index| is_missing(library.folder_path.get(index)))
         .filter_map(|index| u32::try_from(index).ok())
+        .filter(|&row| row_missing(library, row))
         .collect()
 }
 
-/// The Missing File Manager's last scan of a library.
-///
-/// The list can run to tens of thousands of tracks, more than one response
-/// may carry, so it is paged out from here; it belongs to the library it was
-/// taken of and is thrown away once that is reloaded. `rows` is in the
-/// order the manager shows them: the index's, until a column heading sorts
-/// it ([`sort_missing_tracks`]).
+/// Pages and Select All always refer to the same ordered list. A new scan
+/// gets a new token. A reload after one manual repair can renumber rows, so
+/// actions translate the original IDs into the current index before use.
+#[derive(Clone)]
 pub struct MissingScan {
     library: Arc<Library>,
     rows: Arc<Vec<u32>>,
+    members: Arc<HashSet<u32>>,
+    owner: Option<String>,
+    token: String,
 }
 
-/// The missing rows of `library`: a fresh scan when asked for or when the
-/// last one was of another library, the last one otherwise.
-///
-/// With `keep_order` a fresh scan keeps the last one's order: the tracks
-/// still missing stay where they were, as rekordbox's list only loses the
-/// rows a relocate or delete took away (`MissingFileTable::relocateSelectedFiles`
-/// @0x1012a62dc removes them from its array and leaves the rest), and any
-/// track newly missing goes at the end [ASSUME: rekordbox's open list never
-/// gains one].
-fn missing_rows(state: &AppState, library: &Arc<Library>, rescan: bool, keep_order: bool) -> Arc<Vec<u32>> {
-    let mut held = state.missing_scan.lock();
-    if !rescan {
-        if let Some(scan) = held.as_ref().filter(|scan| Arc::ptr_eq(&scan.library, library)) {
-            return Arc::clone(&scan.rows);
-        }
+impl MissingScan {
+    fn new(library: Arc<Library>, rows: Vec<u32>, owner: Option<String>) -> Self {
+        let members = Arc::new(rows.iter().copied().collect());
+        Self { library, rows: Arc::new(rows), members, owner, token: uuid::Uuid::new_v4().to_string() }
     }
-    let mut rows = scan(library);
-    if keep_order {
-        if let Some(last) = held.as_ref() {
-            keep_order_of(last, library, &mut rows);
-        }
+}
+
+fn stale_scan() -> AppError {
+    AppError::new(ErrorKind::Conflict, "The library or missing file list changed. Open the list again.")
+}
+
+fn held_scan(state: &AppState, library: &Arc<Library>, snapshot: &str) -> AppResult<MissingScan> {
+    let (live, owner) = state.playlist_tree_snapshot()?;
+    let scan = state.missing_scan.lock().clone().ok_or_else(stale_scan)?;
+    if !Arc::ptr_eq(&live, library) || scan.token != snapshot || scan.owner != owner
+        || (owner.is_none() && !Arc::ptr_eq(&scan.library, library))
+    {
+        return Err(stale_scan());
     }
-    let rows = Arc::new(rows);
-    *held = Some(MissingScan { library: Arc::clone(library), rows: Arc::clone(&rows) });
-    rows
+    Ok(scan)
+}
+
+/// The writer checks a real installation at the time of writing, since
+/// rekordbox can start or quit while this window stays open. A fixture
+/// keeps the protection state supplied when it was loaded.
+fn check_editable(state: &AppState) -> AppResult<()> {
+    if state.summary().0 && !state.location()?.is_real_install {
+        return Err(AppError::new(ErrorKind::ReadOnly, "Editing is locked while rekordbox is running."));
+    }
+    Ok(())
+}
+
+/// Repeat after acquiring the edit gate. A picker may stay open across
+/// another library load, and a replaced master can reuse the same IDs.
+pub(crate) fn check_snapshot(state: &AppState, library: &Arc<Library>, snapshot: Option<&str>) -> AppResult<()> {
+    if let Some(token) = snapshot {
+        held_scan(state, library, token)?;
+    } else if !Arc::ptr_eq(&state.library()?, library) {
+        return Err(stale_scan());
+    }
+    Ok(())
 }
 
 /// Puts `rows`, of `library`, in the order `last` had the same tracks in,
@@ -165,7 +237,7 @@ fn missing_dto(library: &Library, row: u32) -> MissingTrackDto {
         title: library.title.get(index).to_owned(),
         artist: library.artist_name(row).to_owned(),
         album: library.album_name(row).to_owned(),
-        path: library.folder_path.get(index).to_owned(),
+        path: library.effective_path(row).into_owned(),
     }
 }
 
@@ -176,25 +248,48 @@ fn missing_dto(library: &Library, row: u32) -> MissingTrackDto {
 /// check keep the list's sorted order, for the check after a change made
 /// from the manager.
 #[tauri::command]
-pub async fn missing_tracks(
+pub async fn missing_tracks<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     state: State<'_, Arc<AppState>>,
     offset: u32,
     limit: u32,
     rescan: bool,
     keep_order: Option<bool>,
+    snapshot: Option<String>,
 ) -> AppResult<MissingTracksDto> {
-    let library = state.library()?;
+    let (library, owner) = state.playlist_tree_snapshot()?;
     let state = Arc::clone(&state);
     let wanted = limit.min(MAX_ROWS) as usize;
+    let serial = rescan.then(|| state.missing_scan_serial.fetch_add(1, Ordering::Relaxed).wrapping_add(1));
     blocking("missing_tracks", move || {
-        let rows = missing_rows(&state, &library, rescan, keep_order.unwrap_or(false));
-        let tracks = rows
-            .iter()
-            .skip(offset as usize)
-            .take(wanted)
-            .map(|&row| missing_dto(&library, row))
-            .collect();
-        Ok(MissingTracksDto { total: u32::try_from(rows.len()).unwrap_or(u32::MAX), tracks })
+        let held = if let Some(serial) = serial {
+            let mut rows = scan(&library);
+            let _gate = state.edit_gate.lock();
+            check_snapshot(&state, &library, None)?;
+            if state.missing_scan_serial.load(Ordering::Relaxed) != serial {
+                return Err(stale_scan());
+            }
+            if keep_order.unwrap_or(false) {
+                if let Some(last) = state.missing_scan.lock().as_ref().filter(|scan| scan.owner == owner) {
+                    keep_order_of(last, &library, &mut rows);
+                }
+            }
+            let fresh = MissingScan::new(library, rows, owner);
+            *state.missing_scan.lock() = Some(fresh.clone());
+            // A scan changes no database rows or edit history. Drop cached
+            // browser pages so both newly lost and restored icons update.
+            let _ = tauri::Emitter::emit(&app, "library:changed", state.invalidate_views());
+            fresh
+        } else {
+            held_scan(&state, &library, snapshot.as_deref().ok_or_else(stale_scan)?)?
+        };
+        let tracks = held.rows.iter().skip(offset as usize).take(wanted)
+            .map(|&row| missing_dto(&held.library, row)).collect();
+        Ok(MissingTracksDto {
+            snapshot: held.token,
+            total: count(held.rows.len()),
+            tracks,
+        })
     })
     .await
 }
@@ -284,41 +379,119 @@ pub async fn sort_missing_tracks(
     state: State<'_, Arc<AppState>>,
     column: MissingColumn,
     forwards: bool,
+    snapshot: Option<String>,
 ) -> AppResult<()> {
     let library = state.library()?;
     let state = Arc::clone(&state);
     blocking("sort_missing_tracks", move || {
-        let rows = missing_rows(&state, &library, false, false);
-        let sorted = Arc::new(sorted_rows(&library, &rows, column, forwards)?);
+        let scan = held_scan(&state, &library, snapshot.as_deref().ok_or_else(stale_scan)?)?;
+        let sorted = sorted_rows(&scan.library, &scan.rows, column, forwards)?;
         let mut held = state.missing_scan.lock();
-        // Only over the list it sorted: a rescan in the meantime wins.
-        if held.as_ref().is_some_and(|scan| Arc::ptr_eq(&scan.rows, &rows)) {
-            *held = Some(MissingScan { library: Arc::clone(&library), rows: sorted });
-        }
+        let current = held.as_mut().filter(|held| Arc::ptr_eq(&held.rows, &scan.rows)).ok_or_else(stale_scan)?;
+        current.rows = Arc::new(sorted);
         Ok(())
     })
     .await
 }
 
-/// The rows an action over missing files applies to: the ones named that are
-/// still missing, or with none named every missing track, checked afresh and
-/// in the list's order.
-fn chosen(state: &AppState, library: &Arc<Library>, tracks: Option<&[String]>) -> Vec<u32> {
-    match tracks {
-        None => missing_rows(state, library, true, true).as_ref().clone(),
-        Some(ids) => ids
-            .iter()
-            .filter_map(|id| library.row_of(id))
-            .filter(|&row| is_missing(library.folder_path.get(row as usize)))
-            .collect(),
+/// A browser selection can outlive a chooser or wait in the job queue.
+/// Freeze just its missing members before showing dialogs. A newer scan
+/// invalidates this one, exactly as reopening the manager would.
+#[tauri::command]
+pub async fn begin_browser_relocation(
+    state: State<'_, Arc<AppState>>, tracks: Vec<String>, context: String,
+) -> AppResult<String> {
+    let (library, owner) = state.playlist_tree_snapshot()?;
+    if owner.as_ref() != Some(&context) {
+        return Err(stale_scan());
     }
+    check_editable(&state)?;
+    let state = Arc::clone(&state);
+    let serial = state.missing_scan_serial.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    blocking("begin_browser_relocation", move || {
+        let rows = chosen(&state, &library, Some(&tracks), None)?;
+        let _gate = state.edit_gate.lock();
+        check_snapshot(&state, &library, None)?;
+        if state.missing_scan_serial.load(Ordering::Relaxed) != serial {
+            return Err(stale_scan());
+        }
+        let scan = MissingScan::new(library, rows, owner);
+        let token = scan.token.clone();
+        *state.missing_scan.lock() = Some(scan);
+        Ok(token)
+    }).await
 }
 
-/// What an automatic relocate did.
+/// Only an existing snapshot can request Select All. Browsing commands
+/// may also probe explicit IDs before creating a snapshot.
+pub(crate) fn chosen(
+    state: &AppState, library: &Arc<Library>, tracks: Option<&[String]>, snapshot: Option<&str>,
+) -> AppResult<Vec<u32>> {
+    let mut rows = selection(state, library, tracks, snapshot)?;
+    rows.retain(|&row| row_missing(library, row));
+    Ok(rows)
+}
+
+// Resolve the frozen IDs without touching the filesystem. The batch
+// commands must be able to stop between potentially slow file checks.
+fn selection(
+    state: &AppState, library: &Arc<Library>, tracks: Option<&[String]>, snapshot: Option<&str>,
+) -> AppResult<Vec<u32>> {
+    let held = snapshot.map(|token| held_scan(state, library, token)).transpose()?;
+    let mut seen = HashSet::new();
+    let mut selected = Vec::new();
+    let mut add = |id: u64| {
+        if !seen.insert(id) { return; }
+        let Some(row) = library.row_of_id(id) else { return };
+        if let Some(scan) = &held {
+            let Some(old) = scan.library.row_of_id(id) else { return };
+            if !scan.members.contains(&old)
+                || !scan.library.same_location_as(old, library, row)
+            {
+                return;
+            }
+        }
+        selected.push(row);
+    };
+    if let Some(ids) = tracks {
+        for id in ids.iter().filter_map(|id| id.parse().ok()) { add(id); }
+    } else {
+        let scan = held.as_ref().ok_or_else(stale_scan)?;
+        for &row in scan.rows.iter() {
+            if let Some(&id) = scan.library.ids.get(row as usize) { add(id); }
+        }
+    }
+    Ok(selected)
+}
+
+fn search_rows(
+    state: &AppState, library: &Arc<Library>, tracks: Option<&[String]>, snapshot: Option<&str>,
+    walks: &mut Walks,
+) -> AppResult<(Vec<u32>, usize)> {
+    let rows = selection(state, library, tracks, snapshot)?;
+    let mut pending = rows.len();
+    let mut missing = Vec::with_capacity(pending);
+    for row in rows {
+        if walks.cancelled() { break; }
+        let path = library.effective_path(row);
+        walks.start_track(0, Path::new(path.as_ref()));
+        if library.expects_local_file(row) && is_missing(&path) { missing.push(row); }
+        pending -= 1;
+    }
+    let total = missing.len() + pending;
+    Ok((missing, total))
+}
+
+/// Outcome of a picker, location or Auto repair.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RelocateReportDto {
     pub relocated: u32,
+    pub cancelled: bool,
+    pub unsearched: u32,
+    pub inaccessible: u32,
+    pub unsupported: Vec<String>,
+    pub google_drive_notice: bool,
     /// Missing tracks for which nothing was found.
     pub unresolved: u32,
     /// Files found that are already tracks in the collection, so were not
@@ -334,116 +507,8 @@ pub struct RelocateReportDto {
 /// "and more...".
 const IN_COLLECTION_LISTED: usize = 1000;
 
-/// How many directory entries one run looks at in all, so a search folder
-/// that is the root of a large disk ends rather than runs for an hour.
-/// [ASSUME] rekordbox has no bound, only its progress window's Cancel; rbx's
-/// search has no Cancel, so it has this instead.
-const MAX_ENTRIES: usize = 2_000_000;
-
-/// The search folders, each walked once, on first use, and kept for the run.
-///
-/// [OBS rekordbox 7.2.19 static] Each folder is searched with
-/// `juce::RangedDirectoryIterator (folder, true, "*", findFiles,
-/// FollowSymlinks::yes)` (`$_0`'s inner lambda @0x1012aa64c), stopping at
-/// the first file whose `getFileName()` equals the track's `FileNameL`
-/// (`juce::operator==`, so case and Unicode form count). That iterator goes
-/// depth first: a folder's subfolder is searched as soon as it is met, before
-/// the folder's later entries; hidden folders are searched; links to folders
-/// are followed. So the file a folder gives for a name is the first of that
-/// name in that order, which is what [`walk`] records.
-pub struct Walks {
-    walked: HashMap<PathBuf, HashMap<String, PathBuf>>,
-    budget: usize,
-}
-
-impl Walks {
-    pub fn new() -> Self {
-        Self::with_budget(MAX_ENTRIES)
-    }
-
-    fn with_budget(budget: usize) -> Self {
-        Self { walked: HashMap::new(), budget }
-    }
-
-    /// The first file called `name` under `folder`, in the iterator's order.
-    pub fn find(&mut self, folder: &Path, name: &str) -> Option<PathBuf> {
-        if !self.walked.contains_key(folder) {
-            let found = walk(folder, &mut self.budget);
-            self.walked.insert(folder.to_path_buf(), found);
-        }
-        self.walked.get(folder).and_then(|found| found.get(name)).cloned()
-    }
-}
-
-impl Default for Walks {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Every file under `folder`, by name, the first met in a depth-first walk
-/// winning. A link to a folder is followed once: a link back up the tree
-/// would otherwise be walked forever.
-fn walk(folder: &Path, budget: &mut usize) -> HashMap<String, PathBuf> {
-    use std::collections::HashSet;
-    let mut found: HashMap<String, PathBuf> = HashMap::new();
-    let mut seen: HashSet<(u64, u64)> = HashSet::new();
-    let Some(entries) = open_dir(folder, &mut seen) else { return found };
-    let mut stack = vec![entries];
-    while let Some(entries) = stack.last_mut() {
-        let Some(entry) = entries.next() else {
-            stack.pop();
-            continue;
-        };
-        let Ok(entry) = entry else { continue };
-        if *budget == 0 {
-            break;
-        }
-        *budget -= 1;
-        let path = entry.path();
-        let Ok(mut kind) = entry.file_type() else { continue };
-        if kind.is_symlink() {
-            // perf-ok: a `stat` per link only, under `blocking`.
-            match std::fs::metadata(&path) {
-                Ok(target) => kind = target.file_type(),
-                Err(_) => continue,
-            }
-        }
-        if kind.is_dir() {
-            if let Some(inner) = open_dir(&path, &mut seen) {
-                stack.push(inner);
-            }
-        } else if kind.is_file() {
-            found.entry(entry.file_name().to_string_lossy().into_owned()).or_insert(path);
-        }
-    }
-    found
-}
-
-/// A folder's entries, unless it has been walked already in this walk.
-fn open_dir(dir: &Path, seen: &mut std::collections::HashSet<(u64, u64)>) -> Option<std::fs::ReadDir> {
-    // perf-ok: a plain function, run under `blocking` by the command below.
-    let meta = std::fs::metadata(dir).ok()?;
-    if !first_visit(&meta, seen) {
-        return None;
-    }
-    std::fs::read_dir(dir).ok()
-}
-
-/// Whether a folder has not been met before in this walk, by its device and
-/// inode.
-#[cfg(unix)]
-fn first_visit(meta: &std::fs::Metadata, seen: &mut std::collections::HashSet<(u64, u64)>) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    seen.insert((meta.dev(), meta.ino()))
-}
-
-/// [ASSUME] Windows folder links are rare in music folders and `std` gives
-/// no stable file index, so every folder counts as new there.
-#[cfg(not(unix))]
-fn first_visit(_meta: &std::fs::Metadata, _seen: &mut std::collections::HashSet<(u64, u64)>) -> bool {
-    true
-}
+mod search;
+use search::{Run, Walks};
 
 /// The file a track's `rb_file_id` names on the volume its old path was on,
 /// or `None`.
@@ -455,30 +520,44 @@ fn first_visit(_meta: &std::fs::Metadata, _seen: &mut std::collections::HashSet<
 /// `apfs` or `hfs`; then resolves `/.vol/<NSFileSystemNumber>/<id>`.
 /// `$_0` @0x1012a9bac..0x1012a9c78 then refuses an answer still under
 /// `/.vol/` or containing `/.Trash/`, or without a playable extension
-/// (`hasFileExtension`). [UNKNOWN] what rekordbox for Windows does with the
-/// id; rbx looks it up on macOS only.
+/// (`hasFileExtension`).
+///
+/// [OBS rekordbox 7.2.14 Windows, static, issue #201] The step exists there
+/// too, with the NTFS file index in place of the inode: the function at
+/// 0x141d1e720 opens the drive of the old path, calls `OpenFileById`
+/// (`FileIdType`) and reads `GetFileInformationByHandleEx(FileNameInfo)`; its
+/// caller at 0x1419385a0 refuses `/$Recycle.Bin/` where macOS refuses
+/// `/.Trash/`. See [`refused_by_id`] and `volfs::path_of`. Whether a file
+/// moved and renamed on a real NTFS volume is found this way is not observed
+/// here (native Windows acceptance outstanding).
 fn by_file_id(old: &str, file_id: u64, playable: impl Fn(&Path) -> bool) -> Option<PathBuf> {
     let found = volfs::path_of(Path::new(old), file_id)?;
-    let text = found.to_string_lossy();
-    if text.starts_with("/.vol/") || text.contains("/.Trash/") {
+    if refused_by_id(&found.to_string_lossy()) {
         return None;
     }
     // perf-ok: one `stat`, under `blocking`.
     (playable(&found) && found.is_file()).then_some(found)
 }
 
-/// Whether a file found by its id may be taken: its extension is one
-/// rekordbox plays, or the missing track's own.
+/// Whether an id lookup's answer is one rekordbox throws away: still under
+/// volfs' `/.vol/`, or in the macOS trash or the Windows recycle bin
+/// (`/.Trash/`, `/$Recycle.Bin/`).
 ///
-/// [UNKNOWN] the exact list `$_0` checks (a string built at start-up at
-/// 0x105510d68, plus `rbsc`); a moved file keeps its own extension, so the
-/// track's is accepted too.
-fn playable_like(track: &str) -> impl Fn(&Path) -> bool + '_ {
-    let own = Path::new(track).extension().map(|e| e.to_string_lossy().to_lowercase());
-    move |found: &Path| {
-        let Some(ext) = found.extension().map(|e| e.to_string_lossy().to_lowercase()) else { return false };
-        own.as_deref() == Some(ext.as_str()) || rbl_db::import::AUDIO_EXTENSIONS.contains(&ext.as_str())
+/// [ASSUME] the Windows check is case-insensitive and sees `\` as `/`, as
+/// NTFS does; the bin's folder is always spelled `$Recycle.Bin`.
+fn refused_by_id(found: &str) -> bool {
+    if found.starts_with("/.vol/") || found.contains("/.Trash/") {
+        return true;
     }
+    found.replace('\\', "/").to_lowercase().contains("/$recycle.bin/")
+}
+
+/// [OBS 7.2.19 macOS static, 0x105510d68] The ID filter includes video and rbsc.
+fn playable(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else { return false };
+    matches!(ext.to_ascii_lowercase().as_str(),
+        "mp3" | "mp4" | "m4a" | "wav" | "aif" | "aiff" | "flac" | "fla" |
+        "avi" | "mpg" | "mpeg" | "mov" | "m4v" | "rbsc")
 }
 
 #[cfg(target_os = "macos")]
@@ -547,7 +626,128 @@ mod volfs {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+/// The path a Windows `FILE_NAME_INFO` buffer names on `drive`.
+///
+/// `GetFileInformationByHandleEx(FileNameInfo)` fills a `u32` byte length and
+/// then that many bytes of UTF-16 holding the name from the volume root, with
+/// a leading `\\` and no drive letter.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_name_info_path(drive: char, buf: &[u8]) -> Option<PathBuf> {
+    let len = u32::from_ne_bytes(buf.get(..4)?.try_into().ok()?) as usize;
+    let bytes = buf.get(4..4usize.checked_add(len)?)?;
+    if len == 0 || len % 2 != 0 {
+        return None;
+    }
+    let units: Vec<u16> = bytes.chunks_exact(2).map(|b| u16::from_ne_bytes([b[0], b[1]])).collect();
+    let name = String::from_utf16(&units).ok()?;
+    name.starts_with('\\').then(|| PathBuf::from(format!("{drive}:{name}")))
+}
+
+/// The root directory of `drive` (`X:\`), the hint handle `OpenFileById`
+/// needs.
+///
+/// Never the `\\.\X:` volume device: opening that with read-data access is
+/// denied to a user who is not an administrator.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_volume_root(drive: char) -> String {
+    format!("{}:\\", drive.to_ascii_uppercase())
+}
+
+/// The drive letter of a stored path, as rekordbox takes it: the text before
+/// the first `:` (`0x141938624`), which must be one ASCII letter.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_drive_of(old: &str) -> Option<char> {
+    let (drive, _) = old.split_once(':')?;
+    let mut chars = drive.chars();
+    let letter = chars.next().filter(char::is_ascii_alphabetic)?;
+    chars.next().is_none().then(|| letter.to_ascii_uppercase())
+}
+
+#[cfg(windows)]
+#[allow(
+    unsafe_code,
+    reason = "OpenFileById and GetFileInformationByHandleEx are only reachable through windows-sys; the handles are owned by Files and the buffer is sized for the call"
+)]
+mod volfs {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use std::path::{Path, PathBuf};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileIdType, FileNameInfo, GetFileInformationByHandleEx, OpenFileById, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_ID_DESCRIPTOR, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    /// `FILE_READ_ATTRIBUTES | FILE_READ_DATA | FILE_READ_EA | SYNCHRONIZE | READ_CONTROL`,
+    /// the access 0x120089 rekordbox asks for.
+    const ACCESS: u32 = 0x0012_0089;
+
+    /// `FILE_READ_ATTRIBUTES | SYNCHRONIZE`, all the hint handle is used for.
+    const HINT_ACCESS: u32 = 0x0010_0080;
+
+    /// [OBS rekordbox 7.2.14 Windows, static] nothing for id 0; opens the
+    /// drive of the old path (`CreateFileW`, `OPEN_EXISTING`,
+    /// `FILE_FLAG_BACKUP_SEMANTICS`), `OpenFileById` with the id as a
+    /// `FileIdType` descriptor, then `FileNameInfo` into a 1024-byte buffer.
+    /// [ASSUME] the drive is opened as its root directory `X:\`, not the
+    /// `\\.\X:` volume device: rekordbox 7.2.14 builds the letter and `:` and
+    /// opens it with `FILE_FLAG_BACKUP_SEMANTICS` (alphatheta-docs
+    /// `platform/rekordbox-auto-relocate.md`, Windows), and `OpenFileById`
+    /// takes any file or directory on the volume as its hint. The device open
+    /// asks for `FILE_READ_DATA`, which a non-administrator is denied, so the
+    /// lookup silently gave `None` (#433). The hint needs only
+    /// [`HINT_ACCESS`]. Not observed on a real NTFS volume.
+    pub(super) fn path_of(old: &Path, file_id: u64) -> Option<PathBuf> {
+        if file_id == 0 {
+            return None;
+        }
+        let drive = super::windows_drive_of(&old.to_string_lossy())?;
+        // perf-ok: one volume open and one open by id per missing track, under `blocking`.
+        let volume = std::fs::OpenOptions::new()
+            .access_mode(HINT_ACCESS)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(super::windows_volume_root(drive))
+            .ok()?;
+        // SAFETY: an all-zero descriptor is valid; the fields set below are
+        // the ones `FileIdType` reads.
+        let mut descriptor: FILE_ID_DESCRIPTOR = unsafe { std::mem::zeroed() };
+        descriptor.dwSize = std::mem::size_of::<FILE_ID_DESCRIPTOR>() as u32;
+        descriptor.Type = FileIdType;
+        descriptor.Anonymous.FileId = i64::from_ne_bytes(file_id.to_ne_bytes());
+        // SAFETY: `volume` owns a valid handle and `descriptor` is a
+        // properly filled structure, both alive for the call.
+        let handle = unsafe {
+            OpenFileById(
+                volume.as_raw_handle(),
+                &raw const descriptor,
+                ACCESS,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                FILE_FLAG_BACKUP_SEMANTICS,
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+            return None;
+        }
+        // SAFETY: `OpenFileById` returned a handle nothing else owns.
+        let file = unsafe { std::fs::File::from_raw_handle(handle) };
+        // u64 keeps the buffer 8-byte aligned for FILE_NAME_INFO.
+        let mut buf = [0_u64; 128];
+        // SAFETY: `file` owns a valid handle and `buf` is 1024 writable bytes.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(file.as_raw_handle(), FileNameInfo, buf.as_mut_ptr().cast(), 1024)
+        };
+        if ok == 0 {
+            return None;
+        }
+        // SAFETY: `buf` is initialised and 1024 bytes long.
+        let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), 1024) };
+        super::windows_name_info_path(drive, bytes)
+    }
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 mod volfs {
     use std::path::{Path, PathBuf};
 
@@ -558,7 +758,9 @@ mod volfs {
 
 /// The file name a library row's path ends in.
 fn file_name(path: &str) -> Option<String> {
-    Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned())
+    // A collection imported from Windows can still contain backslashes.
+    let normalized = path.replace('\\', "/");
+    Path::new(&normalized).file_name().map(|n| n.to_string_lossy().into_owned())
 }
 
 /// Preferences › Advanced › Database › Auto Relocate Search Folders.
@@ -573,20 +775,19 @@ pub struct RelocateSearch {
 }
 
 /// The folders Auto Relocate walks, in rekordbox's order: the user's own
-/// that exist, then Music, Movies/Videos and the Desktop where ticked.
+/// (including offline roots for the coverage report), then Music, Movies/Videos and the Desktop where ticked.
 fn search_roots(
     search: &RelocateSearch,
     music: Option<PathBuf>,
     video: Option<PathBuf>,
     desktop: Option<PathBuf>,
 ) -> Vec<PathBuf> {
-    let mut roots: Vec<PathBuf> = search
-        .folders
-        .iter()
-        .map(PathBuf::from)
-        // perf-ok: one `stat` per configured folder, under `blocking`.
-        .filter(|folder| folder.exists())
-        .collect();
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for folder in search.folders.iter().map(PathBuf::from) {
+        if !folder.as_os_str().is_empty() && !roots.contains(&folder) {
+            roots.push(folder);
+        }
+    }
     let system = [(search.music, music), (search.video, video), (search.desktop, desktop)];
     for (ticked, folder) in system {
         if let Some(folder) = folder.filter(|_| ticked) {
@@ -610,23 +811,73 @@ pub struct Wanted {
     pub file_id: u64,
 }
 
+/// A miss in the previous folder matters too. If that folder changes
+/// during the write, a configured root may no longer be the first hit.
+#[derive(Debug, PartialEq, Eq)]
+struct Priority {
+    folder: PathBuf,
+    hit: bool,
+}
+
+impl Priority {
+    fn valid(&self, previous: Option<&Path>) -> bool {
+        match previous {
+            Some(folder) => self.folder == folder,
+            // With no earlier successful move, a configured-root fallback
+            // is still valid. A hit relying on folder priority is not.
+            None => !self.hit,
+        }
+    }
+}
+
 /// What a search decided, before anything is written.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Plan {
     /// Track id and the file it is to point at, in the order searched.
     pub moves: Vec<(String, PathBuf)>,
+    requires: HashMap<String, Priority>,
     /// Files found that already belong to a track.
     pub in_collection: Vec<PathBuf>,
     /// Tracks for which no file was found.
     pub unresolved: u32,
+    /// The search was cancelled; `moves` holds what was found before.
+    pub cancelled: bool,
 }
 
-/// Searches for each wanted track in turn, as rekordbox's `$_0` does.
-///
-/// `by_id` is the file-id look ([`by_file_id`]); `taken` says whether a file
-/// is already a track in the collection. A file this run has already given
-/// to one track is not given to another.
-pub fn plan(
+#[derive(Default)]
+struct Claims {
+    keys: HashSet<String>,
+    files: HashSet<rbl_core::durable::FileIdentity>,
+}
+
+impl Claims {
+    fn reserve(&mut self, path: &Path) -> bool {
+        let new = self.keys.insert(rbl_db::write::relocation_path_key(path));
+        let fresh = rbl_db::write::relocation_identity(path).is_none_or(|id| self.files.insert(id));
+        new && fresh
+    }
+
+    fn contains(&self, path: &Path) -> bool {
+        self.keys.contains(&rbl_db::write::relocation_path_key(path))
+            || rbl_db::write::relocation_identity(path).is_some_and(|id| self.files.contains(&id))
+    }
+}
+
+/// Reject aliases before promoting their folders. Otherwise an owned
+/// hard link in a lower-priority root can redirect the next track.
+fn collection(library: &Library, run: &Run) -> Claims {
+    let mut owned = Claims::default();
+    for row in (0..library.len()).filter_map(|i| u32::try_from(i).ok()) {
+        if run.flag.load(Ordering::Relaxed) { break; }
+        let path = library.effective_path(row);
+        if !path.is_empty() {
+            owned.reserve(Path::new(path.as_ref()));
+        }
+    }
+    owned
+}
+
+fn plan(
     wanted: &[Wanted],
     roots: &[PathBuf],
     walks: &mut Walks,
@@ -634,130 +885,198 @@ pub fn plan(
     taken: impl Fn(&Path) -> bool,
 ) -> Plan {
     let mut out = Plan::default();
-    let mut claimed: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
-    // [OBS static] the folder of the file last relocated to is searched
-    // first (`$_0` @0x1012a9cb0..0x1012a9d08, `SearchMode` 2); it is set by
-    // each successful relocate (the inner lambda @0x1012aa5d4..0x1012aa61c).
+    let mut claimed = Claims::default();
+    let mut listed = HashSet::new();
+    walks.prepare(wanted);
+    // [OBS static] SearchMode 2 tries the parent of the last hit first.
     let mut last: Option<PathBuf> = None;
-    for track in wanted {
+    for (at, track) in wanted.iter().enumerate() {
+        if walks.cancelled() {
+            out.cancelled = true;
+            break;
+        }
+        walks.start_track(at, Path::new(&track.path));
+        let mut priority = None;
         let found = by_id(track).or_else(|| {
-            let first = last.as_ref().and_then(|file| file.parent()).map(Path::to_path_buf);
-            first.iter().chain(roots).find_map(|root| walks.find(root, &track.name))
+            if let Some(folder) = &last {
+                let hit = walks.find(folder, &track.name);
+                priority = Some(Priority { folder: folder.clone(), hit: hit.is_some() });
+                if hit.is_some() { return hit; }
+            }
+            roots.iter().find_map(|root| walks.find(root, &track.name))
         });
+        if walks.cancelled() {
+            out.cancelled = true;
+            break;
+        }
+        walks.examined += 1;
         let Some(found) = found else {
             out.unresolved += 1;
             continue;
         };
-        if taken(&found) || claimed.contains(&found) {
-            if !out.in_collection.contains(&found) {
+        let owned = taken(&found);
+        if walks.cancelled() {
+            walks.examined -= 1;
+            out.cancelled = true;
+            break;
+        }
+        if owned || !claimed.reserve(&found) {
+            if listed.insert(found.clone()) {
                 out.in_collection.push(found);
             }
             continue;
         }
-        claimed.insert(found.clone());
-        last = Some(found.clone());
+        if let Some(required) = priority {
+            out.requires.insert(track.id.clone(), required);
+        }
+        if last.as_deref() != found.parent() {
+            if let Some(previous) = last.take() {
+                walks.release_previous(&previous, roots);
+            }
+            last = found.parent().map(Path::to_path_buf);
+        }
         out.moves.push((track.id.clone(), found));
     }
     out
 }
 
-/// Writes one relocation run (Relocate by location, Auto Relocate) in one
-/// transaction and records it as one "Relocate" entry of the library
-/// history (#502), under the edit gate so no Undo runs between the two.
-/// Answers how many tracks it pointed somewhere.
-fn record_relocation(state: &AppState, moves: &[(String, PathBuf)], manual: bool) -> AppResult<u32> {
-    let _gate = state.edit_gate.lock();
-    let relocation = state
-        .write_history_then(
-            |writer| {
-                if manual { writer.relocate_manual_with_undo(moves) } else { writer.relocate_with_undo(moves) }
-            },
-            |_, (_, relocation)| Ok(relocation),
-        )
-        .map_err(write_error)?;
-    let count = u32::try_from(relocation.len()).unwrap_or(u32::MAX);
-    let edit = LibraryEdit::Relocate(relocation);
-    if !edit.is_empty() {
-        state.edit_history.lock().record(edit, RELOCATE_LABEL);
-    }
-    Ok(count)
+fn count(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
 }
 
-/// Points missing tracks at their moved files, as rekordbox's Auto Relocate
-/// finds them: the tracks named, or every missing track when none are.
-///
-/// Nothing changes unless this is asked for; a track is only ever pointed
-/// at a file that is there and belongs to no other track.
+/// Every mode revalidates the library and uses the same writer. Refresh
+/// before releasing the gate so Undo can never see a half-applied batch.
+fn finish<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &AppState,
+    library: &Arc<Library>,
+    snapshot: Option<&str>,
+    mut plan: Plan,
+    mut report: RelocateReportDto,
+) -> AppResult<RelocateReportDto> {
+    report.cancelled |= plan.cancelled;
+    report.unresolved = plan.unresolved;
+    let gate = state.edit_gate.lock();
+    check_snapshot(state, library, snapshot)?;
+    check_editable(state)?;
+    plan.moves.retain(|(id, _)| library.row_of(id).is_some_and(|row| row_missing(library, row)));
+    if !plan.moves.is_empty() {
+        let folders: HashMap<_, _> = plan.moves.iter()
+            .filter_map(|(id, path)| Some((id.as_str(), path.parent()?))).collect();
+        let (generation, relocation) = state.write_history_then(
+            |writer| writer.relocate_missing_checked(&plan.moves, |id, stored, effective, previous| {
+                let last = previous.and_then(|key| folders.get(key).copied());
+                if plan.requires.get(id).is_some_and(|required| !required.valid(last)) {
+                    report.unresolved += 1;
+                    return false;
+                }
+                library.row_of(id).is_some_and(|row| library.matches_location(row, stored, effective))
+            }),
+            |db, (_, edit)| {
+                let generation = if edit.is_empty() { None } else {
+                    Some(crate::commands::refresh_after_edit(state, db, Touched::Tracks)?)
+                };
+                Ok((generation, edit))
+            },
+        ).map_err(write_error)?;
+        report.relocated = count(relocation.len());
+        plan.in_collection.extend_from_slice(relocation.duplicates());
+        report.unsupported = relocation.unsupported().iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        report.google_drive_notice = relocation.google_drive_notice();
+        if let Some(generation) = generation {
+            state.edit_history.lock().record(LibraryEdit::Relocate(relocation), RELOCATE_LABEL);
+            drop(gate);
+            let _ = tauri::Emitter::emit(app, Touched::Tracks.event(), generation);
+            announce_history(app, state);
+        }
+    }
+    let mut seen = HashSet::new();
+    plan.in_collection.retain(|p| seen.insert(rbl_db::write::relocation_path_key(p)));
+    report.in_collection_total = count(plan.in_collection.len());
+    report.in_collection = plan.in_collection.into_iter().take(IN_COLLECTION_LISTED)
+        .map(|p| p.to_string_lossy().into_owned()).collect();
+    Ok(report)
+}
+
+#[tauri::command]
+pub fn cancel_auto_relocate(id: &str) {
+    search::cancel(id);
+}
+
+pub(crate) async fn relocate_one<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    state: Arc<AppState>,
+    track: String,
+    path: String,
+    snapshot: Option<String>,
+) -> AppResult<RelocateReportDto> {
+    check_editable(&state)?;
+    let library = state.library()?;
+    blocking("relocate_track", move || {
+        let rows = chosen(&state, &library, Some(std::slice::from_ref(&track)), snapshot.as_deref())?;
+        let mut plan = Plan::default();
+        if !rows.is_empty() {
+            plan.moves.push((track, PathBuf::from(path)));
+        }
+        finish(&app, &state, &library, snapshot.as_deref(), plan, RelocateReportDto::default())
+    }).await
+}
+
+fn stored_name(library: &Library, at: usize) -> String {
+    let name = library.file_name.get(at);
+    if name.is_empty() { file_name(library.folder_path.get(at)).unwrap_or_default() } else { name.to_owned() }
+}
+
+fn batch_result(walks: &mut Walks, total: usize) -> RelocateReportDto {
+    walks.saving();
+    RelocateReportDto {
+        // Cancellation can leave the preflight with no rows to iterate.
+        cancelled: walks.cancelled(),
+        unsearched: count(total.saturating_sub(walks.examined)),
+        inaccessible: count(walks.errors),
+        ..RelocateReportDto::default()
+    }
+}
+
+/// Search only the requested selection. A cancelled search writes the
+/// completed matches in a single undoable transaction.
 #[tauri::command]
 pub async fn auto_relocate<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     state: State<'_, Arc<AppState>>,
     search: RelocateSearch,
     tracks: Option<Vec<String>>,
+    snapshot: Option<String>,
 ) -> AppResult<RelocateReportDto> {
     let paths = app.path();
     let (music, video, desktop) = (paths.audio_dir().ok(), paths.video_dir().ok(), paths.desktop_dir().ok());
     let library = state.library()?;
-    let state_for_reload = Arc::clone(&state);
-    let writing = Arc::clone(&state);
-    // `blocking` is `spawn_blocking` with a name: the walk and the writes
-    // happen off the async thread.
-    let report = blocking("auto_relocate", move || {
-        // The missing tracks first, from the index: the walk is the slow
-        // part, and a library with nothing missing need not walk at all.
-        let rows = chosen(&writing, &library, tracks.as_deref());
-        if rows.is_empty() {
-            return Ok(RelocateReportDto::default());
+    check_editable(&state)?;
+    let state = Arc::clone(&state);
+    blocking("auto_relocate", move || {
+        let run = Run::start();
+        let mut walks = Walks::reporting(app.clone(), &run, tracks.as_ref().map_or(0, Vec::len));
+        let (rows, total) = search_rows(&state, &library, tracks.as_deref(), snapshot.as_deref(), &mut walks)?;
+        let mut wanted = Vec::with_capacity(total);
+        for row in rows {
+            if walks.cancelled() { break; }
+            let at = row as usize;
+            let id = library.ids[at].to_string();
+            let path = library.effective_path(row).into_owned();
+            let name = stored_name(&library, at);
+            let file_id = state.read_db(|db| db.file_id(&id)).unwrap_or(0);
+            wanted.push(Wanted { id, path, name, file_id });
         }
-        let wanted: Vec<Wanted> = rows
-            .into_iter()
-            .filter_map(|row| {
-                let index = row as usize;
-                let id = library.ids.get(index).copied().unwrap_or(0).to_string();
-                let path = library.folder_path.get(index).to_owned();
-                let stored = library.file_name.get(index);
-                let name = if stored.is_empty() { file_name(&path)? } else { stored.to_owned() };
-                // An id that cannot be read is a track without one: the
-                // folder search still runs.
-                let file_id = writing.read_db(|db| db.file_id(&id)).unwrap_or(0);
-                Some(Wanted { id, path, name, file_id })
-            })
-            .collect();
-
         let roots = search_roots(&search, music, video, desktop);
-        let mut walks = Walks::new();
-        let plan = plan(
-            &wanted,
-            &roots,
-            &mut walks,
-            |track| by_file_id(&track.path, track.file_id, playable_like(&track.path)),
-            |file| library.row_for_path(file).is_some(),
+        let owned = std::cell::OnceCell::new();
+        let plan = plan(&wanted, &roots, &mut walks,
+            |track| by_file_id(&track.path, track.file_id, playable),
+            |path| owned.get_or_init(|| collection(&library, &run)).contains(path),
         );
-
-        let in_collection_total = u32::try_from(plan.in_collection.len()).unwrap_or(u32::MAX);
-        let in_collection = plan
-            .in_collection
-            .iter()
-            .take(IN_COLLECTION_LISTED)
-            .map(|file| file.to_string_lossy().into_owned())
-            .collect();
-        let unresolved = plan.unresolved;
-        let relocated = if plan.moves.is_empty() {
-            0
-        } else {
-            record_relocation(&writing, &plan.moves, false)?
-        };
-        Ok(RelocateReportDto { relocated, unresolved, in_collection, in_collection_total })
-    })
-    .await?;
-
-    // Only reload if anything moved; a search that found nothing has not
-    // changed the library.
-    if report.relocated > 0 {
-        reload(app.clone(), Arc::clone(&state_for_reload)).await?;
-        announce_history(&app, &state_for_reload);
-    }
-    Ok(report)
+        let report = batch_result(&mut walks, total);
+        drop(walks);
+        finish(&app, &state, &library, snapshot.as_deref(), plan, report)
+    }).await
 }
 
 /// The Missing File Manager's Delete: the missing tracks named, or every
@@ -770,28 +1089,37 @@ pub async fn remove_missing_tracks<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     state: State<'_, Arc<AppState>>,
     tracks: Option<Vec<String>>,
+    snapshot: Option<String>,
 ) -> AppResult<u32> {
+    let snapshot = snapshot.ok_or_else(stale_scan)?;
     let library = state.library()?;
+    check_editable(&state)?;
+    check_snapshot(&state, &library, Some(&snapshot))?;
     let checking = Arc::clone(&state);
-    let ids: Vec<String> = blocking("remove_missing_tracks_scan", move || {
-        Ok(chosen(&checking, &library, tracks.as_deref())
-            .into_iter()
-            .map(|row| library.ids.get(row as usize).copied().unwrap_or(0).to_string())
-            .collect())
-    })
-    .await?;
-    if ids.is_empty() {
-        return Ok(0);
-    }
-    let count = u32::try_from(ids.len()).unwrap_or(u32::MAX);
-    permanent_edit(app, state, "remove_missing_tracks", Touched::Tracks, move |w| {
-        for id in &ids {
-            w.delete_track(id)?;
-        }
-        Ok(())
-    })
-    .await?;
-    Ok(count)
+    let removed = Arc::new(AtomicU32::new(0));
+    let result = Arc::clone(&removed);
+    recorded_edit(app, state, "remove_missing_tracks", Touched::Tracks, "Remove from Collection", move |writer| {
+        let rows = chosen(&checking, &library, tracks.as_deref(), Some(&snapshot))
+            .map_err(|err| rbl_db::DbError::Conflict(err.message))?;
+        let ids: Vec<_> = rows.iter().filter_map(|&row| library.ids.get(row as usize).map(u64::to_string)).collect();
+        let paths = writer.library().track_paths();
+        let (_, edit) = writer.delete_tracks_with_undo_if(&ids, |id, stored, ext| {
+            let Some(row) = library.row_of(id) else { return Ok(false) };
+            if !paths.expects_local_file_now(stored, ext) { return Ok(false); }
+            let path = paths.resolve(stored);
+            if !library.matches_location(row, stored, &path) { return Ok(false); }
+            match file_state(Path::new(&path)) {
+                FileState::Offline => Err(rbl_db::DbError::Conflict(
+                    "Reconnect the missing drive before removing tracks from the collection.".to_owned(),
+                )),
+                FileState::Missing => Ok(true),
+                FileState::Present | FileState::Unknown => Ok(false),
+            }
+        })?;
+        result.store(count(edit.tracks().len()), Ordering::Relaxed);
+        Ok(LibraryEdit::DeleteTracks(edit))
+    }).await?;
+    Ok(removed.load(Ordering::Relaxed))
 }
 
 /// The tracks a Relocate over a selection asks about, in the order given:
@@ -802,16 +1130,15 @@ pub async fn remove_missing_tracks<R: tauri::Runtime>(
 /// @0x1012a6964..0x1012a69b0 passes over a selected track whose file is
 /// there (`File::existsAsFile` on its working path).
 #[tauri::command]
-pub async fn relocation_targets(state: State<'_, Arc<AppState>>, tracks: Vec<String>) -> AppResult<Vec<MissingTrackDto>> {
+pub async fn relocation_targets(
+    state: State<'_, Arc<AppState>>, mut tracks: Vec<String>, snapshot: Option<String>,
+) -> AppResult<Vec<MissingTrackDto>> {
     let library = state.library()?;
+    let state = Arc::clone(&state);
+    tracks.truncate(MAX_ROWS as usize);
     blocking("relocation_targets", move || {
-        Ok(tracks
-            .iter()
-            .take(MAX_ROWS as usize)
-            .filter_map(|id| library.row_of(id))
-            .filter(|&row| is_missing(library.folder_path.get(row as usize)))
-            .map(|row| missing_dto(&library, row))
-            .collect())
+        Ok(chosen(&state, &library, Some(&tracks), snapshot.as_deref())?
+            .into_iter().map(|row| missing_dto(&library, row)).collect())
     })
     .await
 }
@@ -857,9 +1184,10 @@ fn replace_ignoring_case(text: &str, from: &str, to: &str) -> String {
 /// as `/`) starts with `from`, the path with `from` replaced by `to`. `from`
 /// and `to` are the old and new folders with the trailing folder names they
 /// share taken off. Only a file that is there counts.
-fn moved_like(path: &str, file_name: &str, from: &str, to: &str, exists: impl Fn(&Path) -> bool) -> Option<PathBuf> {
-    let child = Path::new(to).join(file_name);
-    if exists(&child) {
+fn moved_like(path: &str, file_name: &str, from: &str, to: &str, mut exists: impl FnMut(&Path) -> bool) -> Option<PathBuf> {
+    let target = if to.len() == 2 && to.ends_with(':') { format!("{to}/") } else { to.to_owned() };
+    let child = Path::new(&target).join(file_name);
+    if !file_name.contains(['/', '\\']) && Path::new(file_name).file_name().is_some() && exists(&child) {
         return Some(child);
     }
     let same = from.chars().count() == to.chars().count() && from.chars().zip(to.chars()).all(|(a, b)| same_char(a, b));
@@ -876,14 +1204,15 @@ fn moved_like(path: &str, file_name: &str, from: &str, to: &str, exists: impl Fn
     exists(&moved).then_some(moved)
 }
 
-/// A path built with `/` in Windows' own separators, as `juce::File` keeps
-/// it, so the library stores what rekordbox would.
-fn native(path: PathBuf) -> PathBuf {
-    if cfg!(windows) {
-        PathBuf::from(path.to_string_lossy().replace('/', "\\"))
-    } else {
-        path
-    }
+/// A path in the form the library stores it.
+///
+/// [OBS rekordbox 7.2.14 Windows, issue #454] `FolderPath` holds forward
+/// slashes and an uppercase drive letter, `C:/Users/…`, for a track Relocate
+/// pointed somewhere, not Windows' backslashes. The index compares stored
+/// paths as text, so a path looked up for "already in the collection" has to
+/// be in that form too. A path without a drive letter is left as it is.
+fn stored_form(path: &Path) -> PathBuf {
+    PathBuf::from(rbl_db::write::rekordbox_folder_path(&path.to_string_lossy()))
 }
 
 /// Relocate's "find other missing file using the location of this track":
@@ -902,36 +1231,50 @@ pub async fn relocate_by_location<R: tauri::Runtime>(
     tracks: Vec<String>,
     from: String,
     to: String,
-) -> AppResult<u32> {
+    snapshot: Option<String>,
+) -> AppResult<RelocateReportDto> {
     let library = state.library()?;
-    let writing = Arc::clone(&state);
-    let state_for_reload = Arc::clone(&state);
-    let found = blocking("relocate_by_location", move || {
-        let moves: Vec<(String, PathBuf)> = tracks
-            .iter()
-            .filter_map(|id| library.row_of(id).map(|row| (id, row)))
-            .filter_map(|(id, row)| {
-                let path = library.folder_path.get(row as usize);
-                if !is_missing(path) {
-                    return None;
+    check_editable(&state)?;
+    let state = Arc::clone(&state);
+    blocking("relocate_by_location", move || {
+        let run = Run::start();
+        let mut walks = Walks::reporting(app.clone(), &run, tracks.len());
+        let (rows, total) = search_rows(&state, &library, Some(&tracks), snapshot.as_deref(), &mut walks)?;
+        let mut plan = Plan::default();
+        let mut claims = Claims::default();
+        for (at, row) in rows.into_iter().enumerate() {
+            if walks.cancelled() { plan.cancelled = true; break; }
+            let path = library.effective_path(row);
+            let path = path.as_ref();
+            let row = row as usize;
+            walks.start_track(at, Path::new(path));
+            let name = stored_name(&library, row);
+            let found = moved_like(path, &name, &from, &to, |candidate| {
+                // perf-ok: check at most two candidates in a blocking task.
+                match candidate.metadata() {
+                    Ok(meta) => meta.is_file(),
+                    Err(error) => {
+                        if error.kind() != std::io::ErrorKind::NotFound { walks.errors += 1; }
+                        false
+                    }
                 }
-                let name = file_name(path)?;
-                // perf-ok: a `stat` or two per track, under `blocking`.
-                let moved = native(moved_like(path, &name, &from, &to, Path::is_file)?);
-                library.row_for_path(&moved).is_none().then(|| (id.clone(), moved))
-            })
-            .collect();
-        if moves.is_empty() {
-            return Ok(0);
+            });
+            if walks.cancelled() { plan.cancelled = true; break; }
+            walks.examined += 1;
+            if let Some(found) = found {
+                let moved = stored_form(&found);
+                if claims.reserve(&moved) {
+                    plan.moves.push((library.ids[row].to_string(), moved));
+                } else {
+                    plan.in_collection.push(moved);
+                }
+            } else {
+                plan.unresolved += 1;
+            }
         }
-        record_relocation(&writing, &moves, true)
-    })
-    .await?;
-    if found > 0 {
-        reload(app.clone(), Arc::clone(&state_for_reload)).await?;
-        announce_history(&app, &state_for_reload);
-    }
-    Ok(found)
+        let report = batch_result(&mut walks, total);
+        finish(&app, &state, &library, snapshot.as_deref(), plan, report)
+    }).await
 }
 
 #[cfg(test)]
@@ -939,10 +1282,24 @@ pub async fn relocate_by_location<R: tauri::Runtime>(
 mod tests {
     use super::*;
 
-    fn touch(path: &Path) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    pub(super) fn touch(path: &Path) {
         // perf-ok: a test's fixture, not a command.
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, b"x").unwrap();
+    }
+
+    /// #454: a looked-up path is in the form the index stores, so "already
+    /// in the collection" compares like with like; a path without a drive
+    /// letter is left alone on every host.
+    #[test]
+    fn a_looked_up_path_takes_the_stored_windows_form() {
+        let stored = |path: &str| stored_form(Path::new(path));
+        assert_eq!(stored("d:\\Music\\Set\\a.wav"), PathBuf::from("D:/Music/Set/a.wav"));
+        assert_eq!(stored("C:/Users/dj/a.wav"), PathBuf::from("C:/Users/dj/a.wav"));
+        assert_eq!(stored("/Volumes/X/a.wav"), PathBuf::from("/Volumes/X/a.wav"));
+        assert_eq!(stored("rel\\a.wav"), PathBuf::from("rel\\a.wav"));
     }
 
     fn wanted(id: &str, name: &str) -> Wanted {
@@ -1033,6 +1390,78 @@ mod tests {
         assert_eq!(alone.moves, [("2".to_owned(), mine.join("B.mp3"))]);
     }
 
+    /// A `FILE_NAME_INFO` as `GetFileInformationByHandleEx` fills it.
+    fn name_info(name: &str) -> Vec<u8> {
+        let units: Vec<u16> = name.encode_utf16().collect();
+        let mut buf = u32::try_from(units.len() * 2).unwrap().to_ne_bytes().to_vec();
+        for unit in units {
+            buf.extend_from_slice(&unit.to_ne_bytes());
+        }
+        // The call's buffer is larger than the name.
+        buf.resize(1024, 0);
+        buf
+    }
+
+    #[test]
+    fn a_windows_file_name_info_becomes_a_path_on_the_stored_drive() {
+        let buf = name_info(r"\Music\New\Renamed.mp3");
+        assert_eq!(windows_name_info_path('D', &buf), Some(PathBuf::from(r"D:\Music\New\Renamed.mp3")));
+        let buf = name_info("\\Müsik\\Ünï ✓.flac");
+        assert_eq!(windows_name_info_path('c', &buf), Some(PathBuf::from("c:\\Müsik\\Ünï ✓.flac")));
+    }
+
+    #[test]
+    fn a_windows_file_name_info_that_cannot_be_read_gives_nothing() {
+        assert_eq!(windows_name_info_path('D', &[]), None);
+        assert_eq!(windows_name_info_path('D', &[1, 0]), None);
+        // Zero length, odd length, a length past the buffer, no leading `\`.
+        assert_eq!(windows_name_info_path('D', &0_u32.to_ne_bytes()), None);
+        let mut odd = 3_u32.to_ne_bytes().to_vec();
+        odd.extend_from_slice(&[b'\\', 0, b'a']);
+        assert_eq!(windows_name_info_path('D', &odd), None);
+        let mut long = name_info(r"\a.mp3");
+        long.truncate(8);
+        assert_eq!(windows_name_info_path('D', &long), None);
+        assert_eq!(windows_name_info_path('D', &name_info("a.mp3")), None);
+        // An unpaired surrogate is not a name.
+        let mut bad = 2_u32.to_ne_bytes().to_vec();
+        bad.extend_from_slice(&0xD800_u16.to_ne_bytes());
+        assert_eq!(windows_name_info_path('D', &bad), None);
+    }
+
+    #[test]
+    fn the_volume_is_the_letter_before_the_first_colon() {
+        assert_eq!(windows_drive_of("D:/Music/a.mp3"), Some('D'));
+        assert_eq!(windows_drive_of(r"c:\Music\a:b.mp3"), Some('C'));
+        assert_eq!(windows_drive_of("/Users/me/a.mp3"), None);
+        assert_eq!(windows_drive_of("Music/a.mp3"), None);
+        assert_eq!(windows_drive_of("DD:/a.mp3"), None);
+        assert_eq!(windows_drive_of(":/a.mp3"), None);
+        assert_eq!(windows_drive_of("1:/a.mp3"), None);
+    }
+
+    #[test]
+    fn the_volume_hint_is_the_drive_root_never_a_device() {
+        assert_eq!(windows_volume_root('D'), "D:\\");
+        assert_eq!(windows_volume_root('c'), "C:\\");
+        for old in ["D:/Music/a.mp3", r"c:\Music\a.mp3"] {
+            let root = windows_volume_root(windows_drive_of(old).unwrap());
+            assert!(!root.starts_with(r"\\.\") && !root.starts_with(r"\\?\"), "{root}");
+            assert_eq!(root.len(), 3);
+            assert!(root.ends_with(":\\"));
+        }
+    }
+
+    #[test]
+    fn an_id_answer_in_a_trash_or_recycle_bin_is_refused() {
+        assert!(refused_by_id("/.vol/16777234/42"));
+        assert!(refused_by_id("/Users/me/.Trash/a.mp3"));
+        assert!(refused_by_id(r"D:\$Recycle.Bin\S-1-5-21\$R1A2B3.mp3"));
+        assert!(refused_by_id("D:/$RECYCLE.BIN/S-1-5-21/a.mp3"));
+        assert!(!refused_by_id(r"D:\Music\Recycle Bin mixes\a.mp3"));
+        assert!(!refused_by_id("/Users/me/Music/a.mp3"));
+    }
+
     #[test]
     fn the_file_id_is_tried_before_any_folder() {
         let dir = tempfile::tempdir().unwrap();
@@ -1061,14 +1490,98 @@ mod tests {
     }
 
     #[test]
-    fn a_walk_stops_at_its_budget() {
+    fn a_walk_pauses_at_the_first_hit_and_resumes_without_losing_a_name() {
         let dir = tempfile::tempdir().unwrap();
         for at in 0..10 {
             touch(&dir.path().join(format!("{at}.mp3")));
         }
-        let mut walks = Walks::with_budget(3);
-        let found = (0..10).filter(|at| walks.find(dir.path(), &format!("{at}.mp3")).is_some()).count();
-        assert_eq!(found, 3);
+        let first = std::fs::read_dir(dir.path()).unwrap().next().unwrap().unwrap().file_name();
+        let mut walks = Walks::new();
+        let mut entries = 0;
+        assert!(walks.find_with_entry(dir.path(), first.to_str().unwrap(), || entries += 1).is_some());
+        assert_eq!(entries, 1);
+        for at in 0..10 {
+            assert!(walks.find_with_entry(dir.path(), &format!("{at}.mp3"), || entries += 1).is_some());
+        }
+        assert_eq!(entries, 10);
+        assert!(walks.find(&dir.path().join("offline"), "lost.mp3").is_none());
+        assert_eq!(walks.errors, 1);
+    }
+
+    #[test]
+    fn a_cancelled_search_keeps_what_it_found_and_looks_no_further() {
+        let dir = tempfile::tempdir().unwrap();
+        touch(&dir.path().join("a.mp3"));
+        touch(&dir.path().join("b.mp3"));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut walks = Walks::new().with_cancel(Arc::clone(&cancel));
+        let roots = [dir.path().to_path_buf()];
+        let seen = std::cell::Cell::new(0);
+        let plan = plan(
+            &[wanted("1", "a.mp3"), wanted("2", "b.mp3")],
+            &roots,
+            &mut walks,
+            |_| {
+                // The first track's lookup is answered; Cancel arrives before the second.
+                seen.set(seen.get() + 1);
+                if seen.get() == 2 {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                None
+            },
+            untaken,
+        );
+        assert!(plan.cancelled);
+        assert_eq!(plan.moves, vec![("1".to_owned(), dir.path().join("a.mp3"))]);
+        assert_eq!(plan.unresolved, 0);
+    }
+
+    #[test]
+    fn a_search_cancelled_before_it_starts_finds_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        touch(&dir.path().join("a.mp3"));
+        let mut walks = Walks::new().with_cancel(Arc::new(AtomicBool::new(true)));
+        let roots = [dir.path().to_path_buf()];
+        let plan = plan(&[wanted("1", "a.mp3")], &roots, &mut walks, no_id, untaken);
+        assert!(plan.cancelled);
+        assert_eq!(plan.moves.len(), 0);
+        assert_eq!(plan.unresolved, 0);
+    }
+
+    #[test]
+    fn cancel_is_scoped_to_one_live_search() {
+        let first = Run::start();
+        let second = Run::start();
+        cancel_auto_relocate(&first.id);
+        assert!(first.flag.load(Ordering::Relaxed));
+        assert!(!second.flag.load(Ordering::Relaxed));
+        let stale = first.id.clone();
+        drop(first);
+        cancel_auto_relocate(&stale);
+        assert!(!second.flag.load(Ordering::Relaxed));
+        cancel_auto_relocate(&second.id);
+        assert!(second.flag.load(Ordering::Relaxed));
+        assert!(!Run::start().flag.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn cancel_during_a_walk_does_not_cache_an_incomplete_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let deep = dir.path().join("a/b/c/d/e/f/g/h/late.mp3");
+        touch(&deep);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut walks = Walks::new().with_cancel(Arc::clone(&cancel));
+        let mut entries = 0;
+        let found = walks.find_with_entry(dir.path(), "late.mp3", || {
+            entries += 1;
+            if entries == 7 {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        });
+        assert_eq!(entries, 7);
+        assert_eq!(found, None);
+        cancel.store(false, Ordering::Relaxed);
+        assert_eq!(walks.find(dir.path(), "late.mp3"), Some(deep));
     }
 
     #[cfg(target_os = "macos")]
@@ -1088,16 +1601,18 @@ mod tests {
         std::fs::remove_dir(dir.path().join("Crate")).unwrap();
 
         let old = old.to_string_lossy().into_owned();
-        let found = by_file_id(&old, id, playable_like(&old)).unwrap();
+        let found = by_file_id(&old, id, playable).unwrap();
         assert_eq!(found.canonicalize().unwrap(), new.canonicalize().unwrap());
         // No number, or a file rekordbox would not play: not found.
-        assert_eq!(by_file_id(&old, 0, playable_like(&old)), None);
+        assert_eq!(by_file_id(&old, 0, playable), None);
         assert_eq!(by_file_id(&old, id, |_: &Path| false), None);
     }
 
     #[test]
-    fn a_found_file_must_be_playable_or_the_tracks_own_kind() {
-        let playable = playable_like("/gone/clip.MP4");
+    fn file_id_matches_use_the_media_extension_filter() {
+        for ext in ["mov", "M4V", "avi", "rbsc", "fla"] {
+            assert!(playable(Path::new(&format!("renamed.{ext}"))));
+        }
         assert!(playable(Path::new("/x/song.mp3")));
         assert!(playable(Path::new("/x/song.AIFF")));
         assert!(playable(Path::new("/x/clip.mp4")));
@@ -1285,7 +1800,7 @@ mod tests {
             TestTrack { id: 11, title: "a", path: gone("a.mp3"), ..TestTrack::default() },
             TestTrack { id: 12, title: "b", path: gone("b.mp3"), ..TestTrack::default() },
         ]));
-        let last = MissingScan { library: Arc::clone(&before), rows: Arc::new(vec![1, 2, 0]) };
+        let last = MissingScan::new(Arc::clone(&before), vec![1, 2, 0], None);
         // Reloaded without "a", with a new missing track and rows renumbered.
         let after = library_from(&[
             TestTrack { id: 13, title: "new", path: gone("new.mp3"), ..TestTrack::default() },
@@ -1300,6 +1815,7 @@ mod tests {
     #[test]
     fn a_file_name_is_the_last_segment_of_a_row_path() {
         assert_eq!(file_name("/Users/x/Music/Track.aiff").as_deref(), Some("Track.aiff"));
+        assert_eq!(file_name(r"D:\Music\Song.mp3").as_deref(), Some("Song.mp3"));
         assert_eq!(file_name(""), None);
     }
     #[test]
@@ -1319,11 +1835,30 @@ mod tests {
         };
         assert_eq!(
             search_roots(&every, music.clone(), video.clone(), desktop.clone()),
-            [mine.clone(), PathBuf::from("/m/Music"), PathBuf::from("/m/Movies"), PathBuf::from("/m/Desktop")]
+            [gone, mine.clone(), PathBuf::from("/m/Music"), PathBuf::from("/m/Movies"), PathBuf::from("/m/Desktop")]
         );
         let only_desktop = RelocateSearch { desktop: true, ..RelocateSearch::default() };
         assert_eq!(search_roots(&only_desktop, music, video, desktop), [PathBuf::from("/m/Desktop")]);
         assert_eq!(search_roots(&RelocateSearch::default(), None, None, None), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn a_folder_listed_twice_is_searched_once() {
+        // rekordbox does not de-duplicate (static audit, #454); a repeat can
+        // only walk the same tree again for the same first match, so rbx
+        // keeps one. Deliberate, see docs/reference/auto-relocate-parity.md.
+        let dir = tempfile::tempdir().unwrap();
+        let mine = dir.path().join("mine");
+        std::fs::create_dir_all(&mine).unwrap();
+        let mine_text = mine.to_string_lossy().into_owned();
+        let search = RelocateSearch {
+            folders: vec![mine_text.clone(), mine_text],
+            music: true,
+            video: false,
+            desktop: false,
+        };
+        // The user's folder is the Music folder too: walked once, in the user's slot.
+        assert_eq!(search_roots(&search, Some(mine.clone()), None, None), [mine]);
     }
 
     #[test]
@@ -1372,12 +1907,12 @@ mod tests {
         (dir, app)
     }
 
-    fn run<T>(future: impl std::future::Future<Output = T>) -> T {
+    pub(super) fn run<T>(future: impl std::future::Future<Output = T>) -> T {
         tauri::async_runtime::block_on(future)
     }
 
     /// `FolderPath`, `FileNameL` and `rb_file_id` as stored.
-    fn link_of(app: &tauri::App<tauri::test::MockRuntime>, id: &str) -> (Option<String>, Option<String>, Option<String>) {
+    pub(super) fn link_of(app: &tauri::App<tauri::test::MockRuntime>, id: &str) -> (Option<String>, Option<String>, Option<String>) {
         app.state::<Arc<AppState>>()
             .read_db(|db| {
                 Ok(db.connection().query_row(
@@ -1414,9 +1949,10 @@ mod tests {
             tracks.clone(),
             "/fixture/audio".into(),
             moved.to_string_lossy().into_owned(),
+            None,
         ))
         .unwrap();
-        assert_eq!(found, 2);
+        assert_eq!(found.relocated, 2);
         let after: Vec<_> = tracks.iter().map(|t| link_of(&app, t)).collect();
         assert_ne!(after, before);
         assert!(after.iter().zip(&before).all(|(new, old)| new.1 == old.1), "manual batch preserves stored filenames");
@@ -1448,14 +1984,14 @@ mod tests {
         let only = |folders: Vec<String>| RelocateSearch { folders, music: false, video: false, desktop: false };
         let tracks: Vec<String> = (3..=5).map(rbl_db::fixture::track_id).collect();
 
-        let report = run(auto_relocate(app.handle().clone(), state(), only(vec![search.to_string_lossy().into_owned()]), Some(tracks.clone()))).unwrap();
+        let report = run(auto_relocate(app.handle().clone(), state(), only(vec![search.to_string_lossy().into_owned()]), Some(tracks.clone()), None)).unwrap();
         assert_eq!(report.relocated, 0);
         assert_eq!(undo_label(&app), None, "nothing found, nothing recorded");
 
         touch(&search.join("a/track003.mp3"));
         touch(&search.join("b/track004.mp3"));
         let before: Vec<_> = tracks.iter().map(|t| link_of(&app, t)).collect();
-        let report = run(auto_relocate(app.handle().clone(), state(), only(vec![search.to_string_lossy().into_owned()]), Some(tracks.clone()))).unwrap();
+        let report = run(auto_relocate(app.handle().clone(), state(), only(vec![search.to_string_lossy().into_owned()]), Some(tracks.clone()), None)).unwrap();
         assert_eq!((report.relocated, report.unresolved), (2, 1));
         let after: Vec<_> = tracks.iter().map(|t| link_of(&app, t)).collect();
         assert_eq!(after[2], before[2], "the track not found is untouched");

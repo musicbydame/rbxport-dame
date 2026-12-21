@@ -89,6 +89,7 @@ pub enum CueEdit {
     Comment { cue: String, comment: String },
     /// A memory loop set as, or cleared from being, its track's Active Loop.
     ActiveLoop { cue: String, on: bool },
+    ClearDuplicateHot { track: String, letter: char, expected: Vec<String> },
     Delete { cue: String },
 }
 
@@ -155,6 +156,9 @@ pub fn apply(writer: &mut rbl_db::write::Writer, edit: CueEdit) -> AppResult<Cue
             writer.set_active_loop(&cue, on).map_err(write_error)?;
             Ok(CueChange { track, cue })
         }
+        CueEdit::ClearDuplicateHot { track, letter, expected } => {
+            clear_duplicate_hot(writer, track, letter, expected).map(|(change, _)| change)
+        }
         CueEdit::Delete { cue } => {
             // Looked up before the delete: a deleted cue no longer reports an
             // owner, and the owner is whose cues the index has to re-read.
@@ -182,7 +186,7 @@ impl CueEdit {
             Self::Colour { .. } => "Cue Color",
             Self::Comment { .. } => "Cue Comment",
             Self::ActiveLoop { .. } => "Active Loop",
-            Self::Delete { .. } => "Delete Cue",
+            Self::ClearDuplicateHot { .. } | Self::Delete { .. } => "Delete Cue",
         }
     }
 }
@@ -227,6 +231,9 @@ fn memory_addition<'a>(before: &'a [CueRow], edit: &CueEdit) -> Option<MemoryAdd
 pub fn apply_recorded(writer: &mut rbl_db::write::Writer, edit: CueEdit) -> AppResult<(CueChange, CueRevision)> {
     let track = match &edit {
         CueEdit::Add { track, .. } | CueEdit::AddLoop { track, .. } => track.clone(),
+        CueEdit::ClearDuplicateHot { track, letter, expected } => {
+            return clear_duplicate_hot(writer, track.clone(), *letter, expected.clone());
+        }
         CueEdit::Move { cue, .. }
         | CueEdit::Slot { cue, .. }
         | CueEdit::Colour { cue, .. }
@@ -278,6 +285,13 @@ pub fn apply_recorded(writer: &mut rbl_db::write::Writer, edit: CueEdit) -> AppR
     let after = writer.cue_rows(&change.track).map_err(write_error)?;
     let revision = CueRevision::between(&change.track, &before, &after);
     Ok((change, revision))
+}
+
+fn clear_duplicate_hot(writer: &mut rbl_db::write::Writer, track: String, letter: char, expected: Vec<String>) -> AppResult<(CueChange, CueRevision)> {
+    let kind = CueKind::Hot(letter).number()?;
+    let cue = expected.first().cloned().ok_or_else(|| AppError::new(ErrorKind::Conflict, "the track's cues have changed since"))?;
+    let revision = writer.clear_duplicate_hot_cue(&track, kind, expected).map_err(write_error)?;
+    Ok((CueChange { track, cue }, revision))
 }
 
 fn owner_of(writer: &rbl_db::write::Writer, cue: &str) -> AppResult<String> {
@@ -445,6 +459,14 @@ pub async fn delete_cue<R: tauri::Runtime>(
     cue: String,
 ) -> AppResult<()> {
     edit_cues(app, state, "delete_cue", CueEdit::Delete { cue }, Record::Entry).await.map(|_| ())
+}
+
+#[tauri::command]
+pub async fn clear_duplicate_hot_cue<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>, state: State<'_, Arc<AppState>>, track: String, letter: char, expected: Vec<String>,
+) -> AppResult<()> {
+    let edit = CueEdit::ClearDuplicateHot { track, letter, expected };
+    edit_cues(app, state, "clear_duplicate_hot_cue", edit, Record::Entry).await.map(|_| ())
 }
 
 /// Convert Memory Cues to Hot Cues: each memory cue of the track, in order
@@ -833,7 +855,8 @@ fn compute_auto_cues_for_row(
     let bpm_x100 = library.bpm_x100[row];
     let analysis_path = state.analysis_path_of(library, row, &track_id);
     let dat_path = (!analysis_path.is_empty())
-        .then(|| rbl_anlz::resolve(share, &analysis_path));
+        .then(|| rbl_anlz::resolve(share, &analysis_path).ok())
+        .flatten();
     let audio = library.audio_path_of(&track_id).filter(|p| !p.is_empty()).map(std::path::Path::new);
     let cues = compute_auto_cues_from_anlz(dat_path.as_deref(), audio, duration_ms, bpm_x100);
     (track_id, cues)

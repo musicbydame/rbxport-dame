@@ -31,7 +31,7 @@ fn text(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<Option<String>>
     })
 }
 
-fn text_or_default(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<String> {
+pub(crate) fn text_or_default(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<String> {
     Ok(text(row, idx)?.unwrap_or_default())
 }
 
@@ -178,8 +178,35 @@ fn mix(acc: u64, a: i64, b: i64) -> u64 {
         .wrapping_add(b.unsigned_abs())
 }
 
+fn push_file_path(lib: &mut Library, row_index: Row, r: &rusqlite::Row<'_>) -> rusqlite::Result<()> {
+    let track_paths = &lib.track_paths;
+    // A cloud-library track's path names rekordbox's Dropbox folder (or,
+    // on the machine that uploaded it, its local copy), and a drive
+    // library's paths name the drive as it was mounted when the library
+    // was made; all resolved here once, as rekordbox resolves them, so
+    // every reader sees the file rekordbox would open. A cloud-shared
+    // track's resolution also depends on which of its copies exist, so
+    // its path columns are kept for `Library::recheck_cloud_paths`.
+    let stored = stored_path(r)?;
+    lib.folder_path.push(&track_paths.resolve(&stored));
+    if stored.content_link & rbl_db::track_path::CLOUD_SHARED != 0 {
+        // [OBS 7.2.11 macOS arm64] set_cloud_track_cache @0x1008c8a64
+        // checks the local device against ExtInfo.ClsInfo.Download in
+        // on-demand mode. Keep the result even if the mode later changes.
+        if !track_paths.is_own_device(&stored)
+            && track_paths.downloaded_here(text_or_default(r, 36)?.as_bytes())
+        {
+            lib.downloaded_here.push(row_index);
+        }
+        lib.cloud_paths.push((row_index, stored));
+    } else if !stored.device_id.is_empty() && !track_paths.is_own_device(&stored) {
+        lib.other_device.push(row_index);
+    }
+    Ok(())
+}
+
 /// The path columns of a `load` row: `FolderPath`, then the four selected
-/// last.
+/// just before `ExtInfo`.
 fn stored_path(r: &rusqlite::Row<'_>) -> rusqlite::Result<rbl_db::StoredPath> {
     Ok(rbl_db::StoredPath {
         folder_path: text_or_default(r, 11)?,
@@ -204,8 +231,7 @@ pub fn load_with_cue_reader(
 ) -> rusqlite::Result<(Library, LoadStats)> {
     let conn = db.connection();
     let t0 = Instant::now();
-    let mut lib = Library::default();
-    let track_paths = db.track_paths();
+    let mut lib = Library { track_paths: db.track_paths(), ..Library::default() };
     let mut stats = LoadStats::default();
 
     let artists = load_lookup(
@@ -246,7 +272,7 @@ pub fn load_with_cue_reader(
                 ImagePath, BitRate, SampleRate, FileSize, ReleaseYear,
                 TrackNo, DiscNo, FileType, BitDepth, Lyricist, DateCreated,
                 DeliveryControl, DeliveryComment,
-                OrgFolderPath, ContentLink, ServiceID, DeviceID
+                OrgFolderPath, ContentLink, ServiceID, DeviceID, ExtInfo
          FROM djmdContent
          WHERE rb_local_deleted = 0",
     )?;
@@ -297,18 +323,7 @@ pub fn load_with_cue_reader(
         lib.rating.push(clamp_u8(num(r, 9)?, 5));
         lib.color.push(clamp_u8(num(r, 10)?, u8::MAX));
 
-        // A cloud-library track's path names rekordbox's Dropbox folder (or,
-        // on the machine that uploaded it, its local copy), and a drive
-        // library's paths name the drive as it was mounted when the library
-        // was made; all resolved here once, as rekordbox resolves them, so
-        // every reader sees the file rekordbox would open. A cloud-shared
-        // track's resolution also depends on which of its copies exist, so
-        // its path columns are kept for `Library::recheck_cloud_paths`.
-        let stored = stored_path(r)?;
-        lib.folder_path.push(&track_paths.resolve(&stored));
-        if stored.content_link & rbl_db::track_path::CLOUD_SHARED != 0 {
-            lib.cloud_paths.push((row_index, stored));
-        }
+        push_file_path(&mut lib, row_index, r)?;
         lib.file_name.push(&text_or_default(r, 12)?);
         lib.analysis_path.push(&text_or_default(r, 13)?);
         lib.artwork_path.push(&text_or_default(r, 19)?);
@@ -317,8 +332,9 @@ pub fn load_with_cue_reader(
         lib.release_date.push(&text_or_default(r, 16)?);
         lib.comment.push(&text_or_default(r, 17)?);
         // `Analysed` is a bitfield whose values are not yet all understood
-        // (105/104/16/17/1 observed); non-zero means rekordbox analysed it.
-        lib.analysed.push(u8::from(num(r, 18)? != 0));
+        // (105/104/16/17/1 observed); non-zero means rekordbox analysed it,
+        // and bit 0x80 is the Analysis Lock.
+        lib.analysed.push(crate::analysed_byte(num(r, 18)?));
         lib.bitrate.push(clamp_u32(num(r, 20)?));
         lib.sample_rate.push(clamp_u32(num(r, 21)?));
         lib.file_size.push(u64::try_from(num(r, 22)?).unwrap_or(0));
@@ -592,7 +608,7 @@ pub fn reload_histories(db: &Db, library: &Library) -> rusqlite::Result<Playlist
 /// paths, and all unaffected sort/search indexes stay in place.
 pub fn reload_metadata(db: &Db, library: &mut Library, ids: &[String]) -> rusqlite::Result<()> {
     let mut statement = db.connection().prepare_cached(
-        "SELECT Rating, ColorID, DJPlayCount, Commnt FROM djmdContent WHERE ID = ?1 AND rb_local_deleted = 0",
+        "SELECT Rating, ColorID, DJPlayCount, Commnt, Analysed FROM djmdContent WHERE ID = ?1 AND rb_local_deleted = 0",
     )?;
     let mut updates = Vec::with_capacity(ids.len());
     for id in ids {
@@ -605,6 +621,7 @@ pub fn reload_metadata(db: &Db, library: &mut Library, ids: &[String]) -> rusqli
                 clamp_u8(num(r, 1)?, u8::MAX),
                 clamp_u16(num(r, 2)?),
                 text_or_default(r, 3)?,
+                crate::analysed_byte(num(r, 4)?),
             ))
         })?;
         updates.push((row, fields));
@@ -613,7 +630,8 @@ pub fn reload_metadata(db: &Db, library: &mut Library, ids: &[String]) -> rusqli
     let mut color_changed = false;
     let mut play_count_changed = false;
     let mut comments = HashMap::new();
-    for (row, (rating, color, plays, comment)) in updates {
+    for (row, (rating, color, plays, comment, analysed)) in updates {
+        library.analysed[row] = analysed;
         rating_changed |= library.rating[row] != rating;
         color_changed |= library.color[row] != color;
         play_count_changed |= library.play_count[row] != plays;

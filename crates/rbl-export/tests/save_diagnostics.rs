@@ -145,6 +145,8 @@ fn successful_export_records_fixed_save_subphases_without_paths_and_repeat_does_
         })
     });
     let report = report.unwrap();
+    // Publishing reports once per file.
+    stages.dedup();
     assert_eq!(stages, ["database", "verifying", "publishing", "finalizing"]);
     assert!(report.verified);
     assert!(
@@ -206,7 +208,7 @@ fn publication_failure_records_only_fixed_fields_and_preserves_the_old_generatio
     let (result, log) = capture(|| {
         export(usb.path(), &track, &mut |progress| {
             assert_ne!(progress.stage, "finalizing", "publication failed before read-back");
-            if progress.stage == "publishing" {
+            if progress.stage == "publishing" && !injected.get() {
                 let staging = std::fs::read_dir(usb.path())
                     .unwrap()
                     .map(|entry| entry.unwrap().path())
@@ -261,7 +263,7 @@ fn published_verification_failure_is_logged_before_unchanged_rollback() {
             if progress.stage == "finalizing" {
                 finalizing = true;
             }
-            if progress.stage == "publishing" {
+            if progress.stage == "publishing" && !injected.get() {
                 let staging = std::fs::read_dir(usb.path())
                     .unwrap()
                     .map(|entry| entry.unwrap().path())
