@@ -3615,22 +3615,34 @@ fn copy_data_observed(from: &Path, to: &Path, durable: bool, progress: &mut dyn 
         for chunk in receive {
             target.write_all(&chunk)?;
             total += chunk.len() as u64;
-            let _ = ack.send(total);
+            let _ = ack.send((total, chunk));
         }
         if durable { rbl_core::durable::flush(&target)?; }
         Ok(total)
     });
     let read_result = (|| -> std::result::Result<(), CopyIoError> {
+        // Recycle completed writes through the progress channel. At most
+        // COPY_QUEUE buffers are queued, plus one per reader and writer.
+        let mut available = Vec::new();
+        let mut remaining = total;
         loop {
-            if let Some(done) = acknowledgements.try_iter().last() { acknowledged = done; }
+            for (done, chunk) in acknowledgements.try_iter() {
+                acknowledged = done;
+                available.push(chunk);
+            }
             if !progress(acknowledged, total) { return Err(CopyIoError::Other(std::io::Error::new(std::io::ErrorKind::Interrupted, "Export stopped"))); }
-            let mut buffer = vec![0_u8; COPY_BUFFER];
+            let mut buffer = available.pop().unwrap_or_default();
+            // Probe EOF with one byte rather than allocating another full chunk.
+            buffer.resize(usize::try_from(remaining).unwrap_or(usize::MAX).clamp(1, COPY_BUFFER), 0);
             #[cfg(all(test, any(unix, windows)))]
             inject_copy_error(from, CopyFault::Read).map_err(CopyIoError::Source)?;
             let read = source.read(&mut buffer).map_err(CopyIoError::Source)?;
             if read == 0 {
                 return Ok(());
             }
+            remaining = remaining.checked_sub(read as u64).ok_or_else(|| CopyIoError::Source(
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "Source grew during copy")
+            ))?;
             buffer.truncate(read);
             incremental::read_bytes(from, read as u64);
             for byte in &buffer { hash = (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3); }
@@ -3646,6 +3658,9 @@ fn copy_data_observed(from: &Path, to: &Path, durable: bool, progress: &mut dyn 
         .map_err(|_| CopyIoError::Other(std::io::Error::other("the copy's writer thread panicked")))?
         .map_err(CopyIoError::Destination)?;
     read_result?;
+    if written != total {
+        return Err(CopyIoError::Source(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "Source shrank during copy")));
+    }
     if !progress(written, total) { return Err(CopyIoError::Other(std::io::Error::new(std::io::ErrorKind::Interrupted, "Export stopped"))); }
     #[cfg(all(test, any(unix, windows)))]
     inject_copy_error(from, CopyFault::Persist).map_err(CopyIoError::Destination)?;
@@ -4022,6 +4037,51 @@ fn staged_files(root: &Path, named: &[&str]) -> std::io::Result<Vec<PathBuf>> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    #[test]
+    fn copy_rejects_size_changes_before_replacing_the_destination() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("track.wav");
+        let target = root.path().join("copy.wav");
+        std::fs::write(&source, b"complete audio").unwrap();
+        std::fs::write(&target, b"previous").unwrap();
+        let mut shorten = true;
+        let result = super::copy_staged_observed(&source, &target, &mut |_, _| {
+            if shorten {
+                std::fs::write(&source, b"short").unwrap();
+                shorten = false;
+            }
+            true
+        });
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+        let result = super::copy_staged_observed(&source, &target, &mut |_, _| {
+            std::fs::write(&source, b"longer than planned").unwrap();
+            true
+        });
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(std::fs::read(&target).unwrap(), b"previous");
+    }
+
+    #[test]
+    fn streamed_copy_keeps_the_last_partial_chunk_and_its_hash() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("track.wav");
+        let target = root.path().join("copy.wav");
+        let mut bytes = vec![42; super::COPY_BUFFER * (super::COPY_QUEUE + 3) + 37];
+        for (index, chunk) in bytes.chunks_mut(super::COPY_BUFFER).enumerate() {
+            chunk[0] = u8::try_from(index).unwrap();
+        }
+        std::fs::write(&source, &bytes).unwrap();
+        let mut last = 0;
+        let copied = super::copy_staged_observed(&source, &target, &mut |done, total| {
+            assert!(done >= last && done <= total);
+            last = done;
+            true
+        }).unwrap();
+        assert_eq!(last, bytes.len() as u64);
+        assert_eq!(copied, (last, super::manifest::hash(&bytes)));
+        assert_eq!(std::fs::read(&target).unwrap(), bytes);
+    }
+
     #[cfg(any(unix, windows))]
     #[test]
     fn ordinary_copy_destination_io_preserves_previous_generation() {
