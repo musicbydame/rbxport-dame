@@ -6,7 +6,8 @@
 set -eu
 
 label=com.musicbydame.rbxport-sync
-checkout="$HOME/Library/Application Support/rbxport-dame-sync"
+# No spaces in this path: the bundled LAME build breaks on them.
+checkout="$HOME/.rbxport-dame-sync"
 plist="$HOME/Library/LaunchAgents/$label.plist"
 log="$HOME/Library/Logs/$label.log"
 

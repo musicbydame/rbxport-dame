@@ -79,7 +79,7 @@ node scripts/release-dame.mjs --build-only  # build and sign only
 
 `scripts/install-dame-sync.sh` keeps the fork on upstream without anyone
 running that. Every hour, on mains power with rbxport closed, a checkout of its
-own (`~/Library/Application Support/rbxport-dame-sync`) looks for new commits on
+own (`~/.rbxport-dame-sync`) looks for new commits on
 `chrisle/rbxport` `main`, merges them with the fork's changes, runs the frontend
 and Rust tests, builds, pushes to the fork's `main` and publishes. The app then
 updates itself. After a conflict, failed test or failed build it publishes
