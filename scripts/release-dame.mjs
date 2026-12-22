@@ -196,7 +196,10 @@ function main() {
   execFileSync("gh", ["release", "create", tag, archive, feed, "-R", REPO, "--target", head,
     "--title", `rbxport ${version}`, "--notes-file", notes, "--latest"], { cwd: root, stdio: "inherit" });
   rmSync(out, { recursive: true });
-  if (sync) notify(`${version} is out with chrisle's latest changes. rbxport will update itself.`);
+  if (sync) {
+    run("cargo", ["clean"]); // 16 GB, for a build that may be weeks from the next
+    notify(`${version} is out with chrisle's latest changes. rbxport will update itself.`);
+  }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
