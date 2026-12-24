@@ -293,3 +293,38 @@ fn a_cue_or_grid_edit_to_the_source_analysis_mid_sync_does_not_refuse() {
     // request again is not up to date: it carries the edit.
     assert!(!sync(usb.path(), &tracks, "After", &mut |_| {}).unwrap().up_to_date);
 }
+
+/// rekordbox 7.3 leaves a migrated OneLibrary in WAL mode with no sidecars
+/// after a clean quit [OBS, phase 14]. Staging used to open it in place to
+/// carry cues, which made SQLite create `-wal` and `-shm` on the stick even
+/// when the export was later refused.
+#[test]
+fn staging_never_creates_wal_sidecars_on_a_checkpointed_wal_catalog() {
+    let source = tempfile::tempdir().unwrap();
+    let usb = common::stick();
+    let tracks = tracks(source.path());
+    sync(usb.path(), &tracks, "Before", &mut |_| {}).unwrap();
+    {
+        let c = rbl_onelibrary::playlists::open_read_write(&db(usb.path())).unwrap();
+        let mode: String = c.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0)).unwrap();
+        assert_eq!(mode, "wal");
+        c.execute("UPDATE property SET deviceName='Checkpointed'", []).unwrap();
+    }
+    for suffix in ["-wal", "-shm"] {
+        assert!(!sidecar(usb.path(), suffix).exists(), "closing the writer checkpoints {suffix}");
+    }
+    let main_before = std::fs::read(db(usb.path())).unwrap();
+    let mut publishing = false;
+    let report = sync(usb.path(), &tracks, "After", &mut |p| {
+        // Later "publishing" events follow each file already published.
+        if p.stage == "publishing" && p.done == 0 {
+            publishing = true;
+            assert_eq!(std::fs::read(db(usb.path())).unwrap(), main_before);
+            for suffix in ["-wal", "-shm"] {
+                assert!(!sidecar(usb.path(), suffix).exists(), "staging created {suffix} on the device");
+            }
+        }
+    })
+    .unwrap();
+    assert!(publishing && report.verified);
+}
